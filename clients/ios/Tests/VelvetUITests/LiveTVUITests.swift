@@ -16,7 +16,7 @@ final class LiveTVUITests: XCTestCase {
         }
         XCUIDevice.shared.orientation = .portrait
         app.launchArguments = [
-            "-VelvetDeepLink", "velvet://tab/live", "-stream_sources", "",
+            "-VelvetDeepLink", "velvet-orbit://tab/live", "-stream_sources", "",
             "-sync_url", "http://127.0.0.1:18881", "-sync_token", "fixture-only",
             "-sync_enabled", "NO", "-active_profile_id", "test-live-tv",
             "-AppleLanguages", "(en)", "-AppleLocale", "en_US"

@@ -84,11 +84,7 @@ struct ContinueWatchingEntry: Identifiable {
     }
 }
 
-/// Home view model — a touch-first port of the Android ui/home/HomeViewModel.kt.
-/// Owns the TMDB rows (independent per-row loading), the hero rotation (14s tick
-/// through the featured pool, pruning items whose enriched details say
-/// digitallyAvailable == false), and the context-menu actions. Continue Watching
-/// and My List come from @Query in the view; this VM only maps/acts on them.
+/// Loads the enabled discovery rows and owns profile-specific actions.
 @MainActor
 final class HomeViewModel: ObservableObject {
 
@@ -96,8 +92,6 @@ final class HomeViewModel: ObservableObject {
     @Published private(set) var tmdbRows: [RowSpec] = []
     /// Each row loads independently; the map fills in as fetches finish.
     @Published private(set) var rowStates: [String: RowState] = [:]
-    /// The billboard item, lazily enriched with details() (logo, runtime, genres).
-    @Published private(set) var hero: MediaItem?
     @Published private(set) var generatedCategories: [HomeCategory] = []
     @Published private(set) var isGeneratingCategory = false
     @Published var categoryError: String?
@@ -125,21 +119,7 @@ final class HomeViewModel: ObservableObject {
     /// already on My List, which has its own rail above them.
     private var hiddenKeys = Set<String>()
 
-    /// Hero details enrichment cache: "type:id" -> full MediaDetails so the
-    /// rotation never refetches an item it has seen.
-    private var detailsCache: [String: MediaDetails] = [:]
-    /// "type:id" keys discovered (via details enrichment) to be not digitally
-    /// available — theater-only movies with nothing on usenet to stream. The
-    /// rotation must never tease them, so they are pruned from the featured pool.
-    private var unavailableHeroKeys = Set<String>()
-    private var rotationTick = 0
-    private var currentHeroKey: String?
-    private var heroTask: Task<Void, Never>?
-    private var rotationTask: Task<Void, Never>?
     private var cancellables = Set<AnyCancellable>()
-
-    /// 14s — long enough to actually read the overview (same as Android).
-    private static let heroRotationNanos: UInt64 = 14_000_000_000
 
     init(tmdb: TmdbRepository, settings: SettingsStore, playback: PlaybackStore,
          companion: any HomeCategoryService, categoryDefaults: UserDefaults = .standard) {
@@ -182,20 +162,9 @@ final class HomeViewModel: ObservableObject {
             }
             .store(in: &cancellables)
 
-        // Idle featured rotation: advance every 14s while there is something to
-        // rotate through.
-        rotationTask = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: HomeViewModel.heroRotationNanos)
-                guard let self, !Task.isCancelled else { return }
-                self.advanceRotation()
-            }
-        }
     }
 
     deinit {
-        rotationTask?.cancel()
-        heroTask?.cancel()
         categoryTask?.cancel()
     }
 
@@ -331,7 +300,6 @@ final class HomeViewModel: ObservableObject {
         guard keys != hiddenKeys else { return }
         hiddenKeys = keys
         recomputeRowStates()
-        recomputeHero()
     }
 
     /// Pull-to-refresh: refetch every row in parallel. Rows that were showing
@@ -358,7 +326,6 @@ final class HomeViewModel: ObservableObject {
         }
         refreshHiddenKeys()
         recomputeRowStates()
-        recomputeHero()
     }
 
     // MARK: - Local-rail mapping helpers
@@ -391,7 +358,6 @@ final class HomeViewModel: ObservableObject {
             if inFlightRows.insert(spec.id).inserted { fetchRow(spec.id) }
         }
         recomputeRowStates()
-        recomputeHero()
     }
 
     /// Display order for this device, today (spec §4f/g):
@@ -451,7 +417,6 @@ final class HomeViewModel: ObservableObject {
         }
         rawRows[rowId] = items
         recomputeRowStates()
-        recomputeHero()
     }
 
     /// Rebuild every row's rendered state from the raw fetches, walking rows in
@@ -473,7 +438,7 @@ final class HomeViewModel: ObservableObject {
             }
             var kept: [MediaItem] = []
             for item in items {
-                let key = heroKey(for: item)
+                let key = "\(item.type.rawValue):\(item.id)"
                 if seen.contains(key) || hiddenKeys.contains(key) { continue }
                 seen.insert(key)
                 kept.append(item)
@@ -487,106 +452,4 @@ final class HomeViewModel: ObservableObject {
         rowStates = states
     }
 
-    // MARK: Hero rotation
-
-    /// Items the idle hero rotates through: the first non-empty loaded row, minus
-    /// known not-digitally-available items, capped at 10. While the highest-priority
-    /// row is still loading, wait for it (empty pool) instead of flashing a lower row.
-    private var featuredPool: [MediaItem] {
-        for spec in tmdbRows {
-            guard let state = rowStates[spec.id] else { return [] }
-            switch state {
-            case .loaded(let items):
-                let candidates = items.filter { !unavailableHeroKeys.contains(heroKey(for: $0)) }
-                if !candidates.isEmpty {
-                    return Array(candidates.prefix(10))
-                }
-                // empty / fully unavailable row — fall through to the next one
-            case .failed:
-                continue
-            case .loading:
-                return []
-            }
-        }
-        return []
-    }
-
-    private func advanceRotation() {
-        if featuredPool.count > 1 {
-            rotationTick += 1
-            recomputeHero()
-        }
-    }
-
-    private func recomputeHero() {
-        let pool = featuredPool
-        guard !pool.isEmpty else {
-            if hero != nil { hero = nil }
-            currentHeroKey = nil
-            return
-        }
-        let base = pool[rotationTick % pool.count]
-        let key = heroKey(for: base)
-        // Same item as currently featured (pool merely refreshed around it) — keep
-        // the enriched hero as is instead of restarting enrichment / flickering.
-        guard key != currentHeroKey else { return }
-        currentHeroKey = key
-        setHero(base: base, key: key)
-    }
-
-    private func setHero(base: MediaItem, key: String) {
-        heroTask?.cancel()
-        if let cached = detailsCache[key] {
-            if !cached.digitallyAvailable {
-                // Known-unavailable item reached the rotation (cache warmed before
-                // the pool pruned it) — never feature it; marking it shrinks the
-                // pool, which advances the rotation to the next candidate.
-                markHeroUnavailable(key)
-                return
-            }
-            hero = mergeHero(base, cached.item)
-            return
-        }
-        hero = base
-        let tmdb = self.tmdb
-        heroTask = Task { [weak self] in
-            let details = try? await tmdb.details(id: base.id, type: base.type)
-            guard let self, !Task.isCancelled, let details else { return }
-            self.detailsCache[key] = details
-            if !details.digitallyAvailable {
-                self.markHeroUnavailable(key)
-            } else if self.currentHeroKey == key {
-                self.hero = self.mergeHero(base, details.item)
-            }
-            // Enrichment failure: keep showing the un-enriched hero; nothing else to do.
-        }
-    }
-
-    private func heroKey(for item: MediaItem) -> String {
-        "\(item.type.rawValue):\(item.id)"
-    }
-
-    private func markHeroUnavailable(_ key: String) {
-        unavailableHeroKeys.insert(key)
-        recomputeHero()
-    }
-
-    /// Prefer row data for imagery (no backdrop flicker), details data for the rest.
-    private func mergeHero(_ base: MediaItem, _ enriched: MediaItem) -> MediaItem {
-        MediaItem(
-            id: base.id,
-            type: base.type,
-            title: enriched.title.isEmpty ? base.title : enriched.title,
-            year: base.year ?? enriched.year,
-            posterUrl: base.posterUrl ?? enriched.posterUrl,
-            backdropUrl: base.backdropUrl ?? enriched.backdropUrl,
-            logoUrl: enriched.logoUrl ?? base.logoUrl,
-            rating: base.rating ?? enriched.rating,
-            overview: base.overview ?? enriched.overview,
-            genres: enriched.genres.isEmpty ? base.genres : enriched.genres,
-            runtimeMinutes: enriched.runtimeMinutes ?? base.runtimeMinutes,
-            imdbId: enriched.imdbId ?? base.imdbId,
-            rankInRow: base.rankInRow
-        )
-    }
 }

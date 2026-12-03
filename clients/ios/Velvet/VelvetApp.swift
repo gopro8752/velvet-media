@@ -23,7 +23,7 @@ struct VelvetApp: App {
                 .environmentObject(container.settings)
                 .environmentObject(container.profiles)
                 .preferredColorScheme(.dark)
-                .tint(VelvetColors.accent)
+                .tint(.orbitMint)
         }
         .modelContainer(modelContainer)
     }
@@ -85,8 +85,8 @@ struct RootGate: View {
 
 /// Bottom tabs: Home, Search, Live TV, Live Sports, Settings. Each owns a NavigationStack;
 /// the player presents as a full-screen cover ABOVE everything (PlayerPresenter).
-/// Quick-open deep links: velvet://tab/{home|search|settings},
-/// velvet://details/{movie|show}/{tmdbId}, velvet://play/{movie|show}/{tmdbId}?s=1&e=2
+/// Quick-open deep links: velvet-orbit://tab/{home|search|settings},
+/// velvet-orbit://details/{movie|show}/{tmdbId}, velvet-orbit://play/{movie|show}/{tmdbId}?s=1&e=2
 struct RootTabs: View {
     @EnvironmentObject private var container: AppContainer
     @Environment(\.scenePhase) private var scenePhase
@@ -112,10 +112,10 @@ struct RootTabs: View {
                 .tabItem { Label("Settings", systemImage: "gearshape.fill") }
                 .tag(2)
         }
-        .background(VelvetColors.background)
+        .background(Color.orbitInk)
         .onOpenURL { handle($0) }
         .onAppear {
-            // Launch-argument deep link (-VelvetDeepLink velvet://…) — same handling
+            // Launch-argument deep link (-VelvetDeepLink velvet-orbit://…) — same handling
             // as onOpenURL, used by automated testing where simctl openurl would
             // hit the "Open in Velvet?" confirmation.
             if let raw = UserDefaults.standard.string(forKey: "VelvetDeepLink"),
@@ -144,7 +144,7 @@ struct RootTabs: View {
     }
 
     private func handle(_ url: URL) {
-        guard url.scheme == "velvet" else { return }
+        guard url.scheme == "velvet-orbit" else { return }
         let parts = url.pathComponents.filter { $0 != "/" }
         switch url.host() {
         case "tab":

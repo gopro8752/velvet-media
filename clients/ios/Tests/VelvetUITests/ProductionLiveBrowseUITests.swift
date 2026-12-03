@@ -59,7 +59,7 @@ final class ProductionLiveBrowseUITests: XCTestCase {
         app.buttons["Done"].tap()
     }
     private func launch(tab: String) {
-        app.launchArguments = ["-VelvetDeepLink", "velvet://tab/\(tab)", "-stream_sources", "",
+        app.launchArguments = ["-VelvetDeepLink", "velvet-orbit://tab/\(tab)", "-stream_sources", "",
                                "-sync_url", backendURL, "-sync_token", "", "-sync_enabled", "NO",
                                "-active_profile_id", "test-production-live", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
         app.launch()

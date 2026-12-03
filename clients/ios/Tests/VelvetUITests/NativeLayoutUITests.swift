@@ -21,7 +21,7 @@ final class NativeLayoutUITests: XCTestCase {
 
     func testIPadHomeUsesNativeWindowInPortraitAndBothLandscapeDirections() throws {
         try requireIPad()
-        launch("velvet://tab/home")
+        launch("velvet-orbit://tab/home")
         XCTAssertTrue(app.buttons["Switch profile"].waitForExistence(timeout: 20))
         assertNativeWindow(landscape: false)
         capture("Home — portrait")
@@ -46,7 +46,7 @@ final class NativeLayoutUITests: XCTestCase {
 
     func testIPadSearchGridAndPushedDetailsRemainUsableAfterRotation() throws {
         try requireIPad()
-        launch("velvet://tab/search")
+        launch("velvet-orbit://tab/search")
         let search = app.textFields.firstMatch
         XCTAssertTrue(search.waitForExistence(timeout: 20))
         XCUIDevice.shared.orientation = .landscapeLeft
@@ -93,7 +93,7 @@ final class NativeLayoutUITests: XCTestCase {
 
     func testIPadDetailsSheetFitsNarrowerPresentationInBothOrientations() throws {
         try requireIPad()
-        launch("velvet://details/show/5371")
+        launch("velvet-orbit://details/show/5371")
         let play = detailsPlayButton
         XCTAssertTrue(play.waitForExistence(timeout: 60), "Public TMDB details must load the iCarly fixture.")
         assertNativeWindow(landscape: false)
@@ -118,7 +118,7 @@ final class NativeLayoutUITests: XCTestCase {
         for scenario in cases {
             app.terminate()
             XCUIDevice.shared.orientation = scenario.start
-            launch("velvet://play/show/5371?s=1&e=7")
+            launch("velvet-orbit://play/show/5371?s=1&e=7")
             assertNativeWindow(landscape: playerFollowsWindow ? scenario.start.isLandscape : true)
             let close = waitForPlayerClose()
             assertWithinWindow(close)
@@ -142,14 +142,14 @@ final class NativeLayoutUITests: XCTestCase {
 
     func testIPhoneBrowsingRemainsPortraitAfterLandscapePlayerDismissal() throws {
         try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .phone, "iPhone-only orientation contract")
-        launch("velvet://tab/home")
+        launch("velvet-orbit://tab/home")
         XCTAssertTrue(app.buttons["Switch profile"].waitForExistence(timeout: 20))
         XCUIDevice.shared.orientation = .landscapeLeft
         assertNativeWindow(landscape: false)
         capture("iPhone Home — physical landscape remains portrait")
 
         app.terminate()
-        launch("velvet://play/show/5371?s=1&e=7")
+        launch("velvet-orbit://play/show/5371?s=1&e=7")
         assertNativeWindow(landscape: true)
         let close = waitForPlayerClose()
         capture("iPhone Player — landscape")

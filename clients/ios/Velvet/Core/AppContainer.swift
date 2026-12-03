@@ -18,6 +18,13 @@ final class AppContainer: ObservableObject {
     init(modelContainer: ModelContainer) {
         HomeCategoryCache.removeRetiredLegacyCategory()
         let settings = SettingsStore()
+        #if DEBUG
+        if settings.backendUrl.isEmpty,
+           let origin = ProcessInfo.processInfo.environment["ORBIT_BACKEND"],
+           let url = URL(string: origin), url.host != nil, ["https", "http"].contains(url.scheme ?? "") {
+            settings.setBackendUrl(origin)
+        }
+        #endif
         self.settings = settings
         self.tmdb = TmdbClient(settings: settings)
         self.streams = StreamClient(settings: settings)

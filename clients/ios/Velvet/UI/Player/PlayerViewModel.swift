@@ -2044,6 +2044,9 @@ final class PlayerViewModel: ObservableObject {
         // progress to ep+2.
         if swapping || tornDown || queueTransitionStarted || handoffHoldsPlayback || handoffProgressSuspended { return }
         if endedHandled { return }
+        // Receiver discovery and an open picker belong to the ending item.
+        // Close them before autoplay clears its stream and changes episode identity.
+        if handoffInProgress { cancelTvHandoff() }
         endedHandled = true
         if let queuePlayback {
             if queueAutoAdvanceSuspended, let next = queuePlayback.next {

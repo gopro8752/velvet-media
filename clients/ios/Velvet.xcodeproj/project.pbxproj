@@ -72,13 +72,16 @@
 		A641DE226AFD61530F851B30 /* DetailsViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD6DA49B15BB60FDD97EACED /* DetailsViewModel.swift */; };
 		A772B9C2CDDC2B5CCEC20D78 /* ReleaseGroupBlocks.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3743862E588280F86EFDBDDD /* ReleaseGroupBlocks.swift */; };
 		AE11EC6E29FC53618CE07CE0 /* FairPlayLiveTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EF2F49ACD1042D2248586F6E /* FairPlayLiveTests.swift */; };
+		B0EC2EEBB37EA475FEC8E810 /* OrbitMixes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51A192E27D7B66B1FDBD46E7 /* OrbitMixes.swift */; };
 		B1BC1EE35F36284460937A97 /* HomeViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 05867BEF361CD72DBDFD8019 /* HomeViewModel.swift */; };
 		B3C2FAF4D5B9D3EECCE0E94C /* ExactRecoveryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5F6B1129FA11BE1C4FBDBB6C /* ExactRecoveryTests.swift */; };
 		BD77C232BDD8B4A1AE405724 /* SearchView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9682D1ECADED7EBEC63BCDDB /* SearchView.swift */; };
+		C1501DAC427FD088906A9585 /* OrbitDeck.swift in Sources */ = {isa = PBXBuildFile; fileRef = E451FCF121619BEF08446701 /* OrbitDeck.swift */; };
 		C2701450C54E0773A98EB61A /* PlayerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9D06C8931B427B6DA48AA4A3 /* PlayerView.swift */; };
 		C6B5B61B3BDFA59BFD631ABB /* UpNextOverlay.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3D5C62A752F271B17649CF21 /* UpNextOverlay.swift */; };
 		C8F58E7242CA3688E3F96DAA /* TVHandoffPlayerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6F1E8B00AC96935F944E2A15 /* TVHandoffPlayerTests.swift */; };
 		CED8C63ED57E2AB2D5288DCF /* StreamPickerSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = FE049D8DB52C971DA5676700 /* StreamPickerSheet.swift */; };
+		CF65CE5A048804D567E2612F /* OrbitLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = 011B915EB811DF370E575361 /* OrbitLibrary.swift */; };
 		D5D516AD52091957C7415D87 /* LiveTVClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = F77A9CD6CD56BD473AC3719E /* LiveTVClient.swift */; };
 		D65034F8B0ABDB33342DFEFA /* TmdbDtos.swift in Sources */ = {isa = PBXBuildFile; fileRef = 09F6C112D9EC3663C76C975A /* TmdbDtos.swift */; };
 		D88606D80C6AF6B7EF05EF83 /* RealSportsSmokeUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D4A759314F69BE792C89FFFA /* RealSportsSmokeUITests.swift */; };
@@ -124,6 +127,7 @@
 
 /* Begin PBXFileReference section */
 		003D2FBE11E617C14868EB66 /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Models.swift; sourceTree = "<group>"; };
+		011B915EB811DF370E575361 /* OrbitLibrary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OrbitLibrary.swift; sourceTree = "<group>"; };
 		03914328D9BE086176EB5DB7 /* HomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeView.swift; sourceTree = "<group>"; };
 		054E78FA16DFFF05D359FE2D /* FairPlayLiveEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FairPlayLiveEngine.swift; sourceTree = "<group>"; };
 		05867BEF361CD72DBDFD8019 /* HomeViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeViewModel.swift; sourceTree = "<group>"; };
@@ -156,6 +160,7 @@
 		4ECBBE562E9D1A02EA963B46 /* ProfileCategoryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProfileCategoryTests.swift; sourceTree = "<group>"; };
 		4F1207C0069593C32CB51CCB /* LivePlayerViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LivePlayerViewModel.swift; sourceTree = "<group>"; };
 		513BC75CF247A64964A45464 /* SettingsStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsStore.swift; sourceTree = "<group>"; };
+		51A192E27D7B66B1FDBD46E7 /* OrbitMixes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OrbitMixes.swift; sourceTree = "<group>"; };
 		51F17D66F1E718884199AD55 /* StreamLookahead.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StreamLookahead.swift; sourceTree = "<group>"; };
 		52A44D2688ACF4F691B68863 /* DetailsSections.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DetailsSections.swift; sourceTree = "<group>"; };
 		550F737EADAB77C963827F01 /* TmdbBackendTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TmdbBackendTests.swift; sourceTree = "<group>"; };
@@ -211,6 +216,7 @@
 		DDF1704F450D81DD4C5AA42C /* TmdbRequest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TmdbRequest.swift; sourceTree = "<group>"; };
 		E17D16AF62BDCDCC5BF48ABB /* StreamTags.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StreamTags.swift; sourceTree = "<group>"; };
 		E215B1BBB8FC62B61D6C0434 /* LiveSportsUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveSportsUITests.swift; sourceTree = "<group>"; };
+		E451FCF121619BEF08446701 /* OrbitDeck.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OrbitDeck.swift; sourceTree = "<group>"; };
 		E906C41CBBB4DB147FBD573A /* HomeCategories.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeCategories.swift; sourceTree = "<group>"; };
 		E913C46640E7803F5F817DE9 /* PlayerControls.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayerControls.swift; sourceTree = "<group>"; };
 		EAE4E96000F5FAF7B6908A08 /* LiveTV.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveTV.swift; sourceTree = "<group>"; };
@@ -349,6 +355,9 @@
 				258A7E0B827146CE635B453C /* HomeRow.swift */,
 				03914328D9BE086176EB5DB7 /* HomeView.swift */,
 				05867BEF361CD72DBDFD8019 /* HomeViewModel.swift */,
+				E451FCF121619BEF08446701 /* OrbitDeck.swift */,
+				011B915EB811DF370E575361 /* OrbitLibrary.swift */,
+				51A192E27D7B66B1FDBD46E7 /* OrbitMixes.swift */,
 			);
 			path = Home;
 			sourceTree = "<group>";
@@ -667,6 +676,9 @@
 				9610A7A346A2A47872526F61 /* LiveTVView.swift in Sources */,
 				DDF4A9C158E10439AF40BCE3 /* Models.swift in Sources */,
 				7A4BCFB413895A537D7C3CB6 /* MovieReleaseBlocks.swift in Sources */,
+				C1501DAC427FD088906A9585 /* OrbitDeck.swift in Sources */,
+				CF65CE5A048804D567E2612F /* OrbitLibrary.swift in Sources */,
+				B0EC2EEBB37EA475FEC8E810 /* OrbitMixes.swift in Sources */,
 				8A13E715C4C0AFF2FC05FB6A /* OrientationLock.swift in Sources */,
 				FB794E37E54D8EB40C8DB61E /* Persistence.swift in Sources */,
 				18F22ECD61C2C9B5F53D7D10 /* PlaybackOptionsSheet.swift in Sources */,
@@ -815,6 +827,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				"IPHONEOS_DEPLOYMENT_TARGET[sdk=iphonesimulator*]" = 18.5;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
@@ -840,7 +853,7 @@
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 1.10.2;
-				PRODUCT_BUNDLE_IDENTIFIER = tv.velvet.ios;
+				PRODUCT_BUNDLE_IDENTIFIER = tv.velvet.ios.orbit;
 				SDKROOT = iphoneos;
 				SWIFT_VERSION = 5.10;
 				TARGETED_DEVICE_FAMILY = "1,2";
@@ -896,6 +909,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				"IPHONEOS_DEPLOYMENT_TARGET[sdk=iphonesimulator*]" = 18.5;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -916,7 +930,7 @@
 					"@executable_path/Frameworks",
 					"@loader_path/Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = tv.velvet.ios.uitests;
+				PRODUCT_BUNDLE_IDENTIFIER = tv.velvet.ios.orbit.uitests;
 				SDKROOT = iphoneos;
 				SWIFT_VERSION = 5.10;
 				TARGETED_DEVICE_FAMILY = "1,2";
@@ -934,7 +948,7 @@
 					"@executable_path/Frameworks",
 					"@loader_path/Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = tv.velvet.ios.tests;
+				PRODUCT_BUNDLE_IDENTIFIER = tv.velvet.ios.orbit.tests;
 				SDKROOT = iphoneos;
 				SWIFT_VERSION = 5.10;
 				TARGETED_DEVICE_FAMILY = "1,2";
@@ -953,7 +967,7 @@
 					"@executable_path/Frameworks",
 					"@loader_path/Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = tv.velvet.ios.tests;
+				PRODUCT_BUNDLE_IDENTIFIER = tv.velvet.ios.orbit.tests;
 				SDKROOT = iphoneos;
 				SWIFT_VERSION = 5.10;
 				TARGETED_DEVICE_FAMILY = "1,2";
@@ -972,7 +986,7 @@
 					"@executable_path/Frameworks",
 					"@loader_path/Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = tv.velvet.ios.uitests;
+				PRODUCT_BUNDLE_IDENTIFIER = tv.velvet.ios.orbit.uitests;
 				SDKROOT = iphoneos;
 				SWIFT_VERSION = 5.10;
 				TARGETED_DEVICE_FAMILY = "1,2";
@@ -994,7 +1008,7 @@
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 1.10.2;
-				PRODUCT_BUNDLE_IDENTIFIER = tv.velvet.ios;
+				PRODUCT_BUNDLE_IDENTIFIER = tv.velvet.ios.orbit;
 				SDKROOT = iphoneos;
 				SWIFT_VERSION = 5.10;
 				TARGETED_DEVICE_FAMILY = "1,2";

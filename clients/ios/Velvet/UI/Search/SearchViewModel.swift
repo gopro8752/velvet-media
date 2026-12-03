@@ -2,7 +2,7 @@ import Foundation
 
 /// Search tab state — iOS port of the Android SearchViewModel
 /// (~/velvet/.../ui/search/SearchViewModel.kt):
-/// 350 ms debounce, minimum 2 trimmed characters, consecutive duplicate
+/// 180 ms debounce, minimum 2 trimmed characters, consecutive duplicate
 /// queries skipped (distinctUntilChanged), results deduped by (type, id).
 ///
 /// `query` is what the user typed, kept verbatim for the text field.
@@ -23,7 +23,7 @@ final class SearchViewModel: ObservableObject {
     /// Last trimmed query a search completed for — duplicate-query guard.
     private var lastSearched: String?
 
-    private static let debounceMs = 350
+    private static let debounceMs = 180
     private static let minQueryLength = 2
 
     var trimmedQuery: String {
@@ -35,6 +35,7 @@ final class SearchViewModel: ObservableObject {
     func configure(tmdb: TmdbRepository) {
         guard self.tmdb == nil else { return }
         self.tmdb = tmdb
+        if !trimmedQuery.isEmpty { scheduleSearch(debounced: false) }
     }
 
     /// Keyboard "search" key: skip whatever is left of the debounce and run now.

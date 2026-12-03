@@ -1,7 +1,7 @@
 import SwiftUI
 import SwiftData
 
-/// Details screen — touch port of the Android DetailsScreen.kt.
+/// Media details for the active profile.
 /// Pushed via .navigationDestination(for: MediaItem.self) (declared by each
 /// tab's NavigationStack). Thin wrapper so the inner view can build its
 /// @StateObject VM and @Query predicates from init parameters.
@@ -32,7 +32,16 @@ private struct DetailsScreenView: View {
     @Query private var watchedRows: [WatchedEpisode]
     @Query private var myListRows: [MyListItem]
 
+    private enum Panel: String {
+        case episodes = "Episodes"
+        case cast = "Cast"
+        case related = "More like this"
+    }
+
+    @State private var selectedPanel: Panel?
     @State private var playTarget: PlayTarget?
+    @Namespace private var panelSelection
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// Context-menu "Details" pushes (card taps use NavigationLink directly).
     @State private var pushedItem: MediaItem?
 
@@ -68,9 +77,10 @@ private struct DetailsScreenView: View {
 
     var body: some View {
         ZStack {
-            VelvetColors.background.ignoresSafeArea()
+            Color.orbitInk.ignoresSafeArea()
             content
         }
+        .toolbar(.visible, for: .navigationBar)
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(.hidden, for: .navigationBar)
         .task { await vm.loadIfNeeded() }
@@ -85,7 +95,7 @@ private struct DetailsScreenView: View {
         if vm.loading {
             ProgressView()
                 .controlSize(.large)
-                .tint(VelvetColors.accent)
+                .tint(Color.orbitMint)
         } else if let message = vm.errorMessage {
             DetailsErrorView(
                 message: message,
@@ -100,90 +110,128 @@ private struct DetailsScreenView: View {
     private func loadedContent(_ details: MediaDetails) -> some View {
         let play = DetailsViewModel.resolvePlayState(
             details: details, progress: progress, watched: watchedSet)
+        var panels: [Panel] = []
+        if details.item.type == .show && details.seasons.contains(where: { $0.number >= 1 }) {
+            panels.append(.episodes)
+        }
+        if !details.cast.isEmpty { panels.append(.cast) }
+        if !details.similar.isEmpty { panels.append(.related) }
+        let current = selectedPanel ?? panels.first
+
         return GeometryReader { geometry in
-            let contentWidth = min(geometry.size.width, 1100)
-            let expanded = geometry.size.width >= 600
-            let heroHeight: CGFloat = expanded
-                ? min(480, max(340, geometry.size.width * 0.45), max(300, geometry.size.height * 0.65))
-                : 340
+            let width = min(geometry.size.width, 1100)
+            let wide = geometry.size.width >= 600
+            let height = geometry.size.height + geometry.safeAreaInsets.top + geometry.safeAreaInsets.bottom
+            let heroHeight = wide ? min(490, max(290, height * 0.47)) : min(450, max(295, height * 0.46))
+
             ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    DetailsHeaderView(details: details, height: heroHeight,
-                                      contentWidth: contentWidth, expanded: expanded,
-                                      topInset: geometry.safeAreaInsets.top)
-
-                    VStack(alignment: .leading, spacing: 0) {
+                LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
+                    DetailsHeaderView(details: details, height: heroHeight, contentWidth: width,
+                                      expanded: wide, topInset: geometry.safeAreaInsets.top)
+                    VStack(alignment: .leading, spacing: 16) {
                         actionButtons(play)
-                            .padding(.top, 14)
-
                         if let overview = details.item.overview, !overview.isEmpty {
-                            Text(overview)
-                                .font(VelvetFont.body(expanded ? 15 : 13))
-                                .foregroundStyle(VelvetColors.textSecondary)
-                                .lineLimit(expanded ? 4 : 3)
-                                .frame(maxWidth: 760, alignment: .leading)
-                                .padding(.horizontal, 16)
-                                .padding(.top, 14)
-                        }
-
-                        if details.item.type == .show,
-                           details.seasons.contains(where: { $0.number >= 1 }) {
-                            seasonsSection(details, twoColumns: contentWidth >= 960)
-                        }
-
-                        if !details.cast.isEmpty {
-                            DetailsCastRow(cast: details.cast)
-                                .padding(.top, 28)
-                        }
-
-                        if !details.similar.isEmpty {
-                            similarSection(details)
-                                .padding(.top, 28)
+                            DetailsSynopsis(text: overview, tagline: details.tagline)
                         }
                     }
-                    .frame(maxWidth: contentWidth, alignment: .leading)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 14)
+                    .frame(maxWidth: width, alignment: .leading)
                     .frame(maxWidth: .infinity)
+
+                    if let current {
+                        Section {
+                            Group {
+                                switch current {
+                                case .episodes: seasonsSection(details, twoColumns: width >= 860)
+                                case .cast: DetailsCastRow(cast: details.cast)
+                                case .related: similarSection(details, width: width)
+                                }
+                            }
+                            .frame(maxWidth: width, alignment: .leading)
+                            .frame(maxWidth: .infinity)
+                        } header: {
+                            panelBar(panels, current: current)
+                                .frame(maxWidth: width, alignment: .leading)
+                                .frame(maxWidth: .infinity)
+                                .background(Color.orbitInk.opacity(0.94))
+                        }
+                    }
                 }
-                .padding(.bottom, 28)
+                .padding(.bottom, 36)
             }
             .scrollIndicators(.hidden)
-            // Extend the artwork, while the header reserves this reader's
-            // original safe area for its title and metadata.
-            .ignoresSafeArea(edges: .top)
         }
     }
 
-    // MARK: - action buttons
+    private func panelBar(_ panels: [Panel], current: Panel) -> some View {
+        HStack(spacing: 0) {
+            ForEach(panels, id: \.self) { panel in
+                let chosen = current == panel
+                Button {
+                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) {
+                        selectedPanel = panel
+                    }
+                } label: {
+                    Text(panel.rawValue)
+                        .font(VelvetFont.display(15, .semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .foregroundStyle(chosen ? Color.orbitMint : Color.white.opacity(0.64))
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background {
+                            if chosen {
+                                Capsule()
+                                    .fill(Color.orbitMint.opacity(0.13))
+                                    .matchedGeometryEffect(id: "selection", in: panelSelection)
+                            }
+                        }
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(chosen ? .isSelected : [])
+            }
+        }
+        .padding(3)
+        .background(.white.opacity(0.055), in: Capsule())
+        .overlay(Capsule().strokeBorder(.white.opacity(0.09)))
+        .frame(maxWidth: 520)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 8)
+    }
 
     private func actionButtons(_ play: DetailsViewModel.PlayState) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 10) {
-                Button {
-                    playTarget = play.target
-                } label: {
-                    Label(play.label, systemImage: "play.fill")
-                }
-                .buttonStyle(DetailsActionButtonStyle(prominent: true))
+        HStack(spacing: 10) {
+            Button {
+                playTarget = play.target
+            } label: {
+                Label(play.label, systemImage: "play.fill")
+                    .minimumScaleFactor(0.72)
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(DetailsActionButtonStyle(prominent: true))
 
+            Button {
+                vm.toggleMyList()
+            } label: {
+                Label(inMyList ? "In List" : "My List", systemImage: inMyList ? "checkmark" : "plus")
+                    .labelStyle(.iconOnly)
+                    .contentTransition(.symbolEffect(.replace))
+                    .foregroundStyle(inMyList ? Color.orbitMint : Color.white)
+            }
+            .buttonStyle(DetailsActionButtonStyle())
+
+            if play.showStartOver {
                 Button {
-                    vm.toggleMyList()
+                    playTarget = vm.startOverTarget()
                 } label: {
-                    Label(inMyList ? "In List" : "My List",
-                          systemImage: inMyList ? "checkmark" : "plus")
+                    Label("Start Over", systemImage: "arrow.counterclockwise")
+                        .labelStyle(.iconOnly)
                 }
                 .buttonStyle(DetailsActionButtonStyle())
-
-                if play.showStartOver {
-                    Button {
-                        playTarget = vm.startOverTarget()
-                    } label: {
-                        Label("Start Over", systemImage: "arrow.counterclockwise")
-                    }
-                    .buttonStyle(DetailsActionButtonStyle())
-                }
             }
-            .padding(.horizontal, 16)
         }
+        .frame(maxWidth: 530)
     }
 
     // MARK: - seasons + episodes
@@ -191,14 +239,14 @@ private struct DetailsScreenView: View {
     @ViewBuilder
     private func seasonsSection(_ details: MediaDetails, twoColumns: Bool) -> some View {
         let columns = Array(repeating: GridItem(.flexible(), spacing: 8, alignment: .top), count: twoColumns ? 2 : 1)
-        DetailsSeasonChips(
+        DetailsSeasonPicker(
             seasons: details.seasons.filter { $0.number >= 1 },
             selectedSeason: vm.selectedSeason,
             onSelect: { vm.selectSeason($0) },
             onMarkSeasonWatched: { vm.markSeasonWatched($0.number) },
             onClearSeasonHistory: { vm.clearSeasonHistory($0.number) }
         )
-        .padding(.top, 22)
+        .padding(.top, 4)
 
         if vm.episodesLoading {
             LazyVGrid(columns: columns, spacing: 4) {
@@ -293,51 +341,52 @@ private struct DetailsScreenView: View {
 
     // MARK: - more like this
 
-    private func similarSection(_ details: MediaDetails) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            RowHeader(title: "More Like This")
-            ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(alignment: .top, spacing: 12) {
-                    ForEach(details.similar) { similar in
-                        NavigationLink(value: similar) {
-                            PosterCard(item: similar)
+    private func similarSection(_ details: MediaDetails, width: CGFloat) -> some View {
+        let count = max(3, Int((width - 28) / 145))
+        let posterWidth = max(1, (width - 40 - CGFloat(count - 1) * 12) / CGFloat(count))
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 12, alignment: .top), count: count)
+        return LazyVGrid(columns: columns, spacing: 18) {
+            ForEach(details.similar) { similar in
+                NavigationLink {
+                    DetailsView(item: similar)
+                } label: {
+                    PosterCard(item: similar, width: posterWidth)
+                }
+                .buttonStyle(.plain)
+                .contextMenu {
+                    Button {
+                        pushedItem = similar
+                    } label: {
+                        // "Go to details" — matches Android's similar-card
+                        // sheet and the Home menus.
+                        Label("Go to details", systemImage: "info.circle")
+                    }
+                    Button {
+                        // No season/episode: the player resolves next
+                        // unwatched / S1 E1.
+                        playTarget = PlayTarget(
+                            mediaId: similar.id, type: similar.type,
+                            season: nil, episode: nil)
+                    } label: {
+                        Label("Play", systemImage: "play.fill")
+                    }
+                    if vm.isInMyList(similar) {
+                        Button {
+                            vm.toggleMyList(for: similar)
+                        } label: {
+                            Label("Remove from My List", systemImage: "minus.circle")
                         }
-                        .buttonStyle(.plain)
-                        .contextMenu {
-                            Button {
-                                pushedItem = similar
-                            } label: {
-                                // "Go to details" — matches Android's similar-card
-                                // sheet and the Home menus.
-                                Label("Go to details", systemImage: "info.circle")
-                            }
-                            Button {
-                                // No season/episode: the player resolves next
-                                // unwatched / S1 E1.
-                                playTarget = PlayTarget(
-                                    mediaId: similar.id, type: similar.type,
-                                    season: nil, episode: nil)
-                            } label: {
-                                Label("Play", systemImage: "play.fill")
-                            }
-                            if vm.isInMyList(similar) {
-                                Button {
-                                    vm.toggleMyList(for: similar)
-                                } label: {
-                                    Label("Remove from My List", systemImage: "minus.circle")
-                                }
-                            } else {
-                                Button {
-                                    vm.toggleMyList(for: similar)
-                                } label: {
-                                    Label("Add to My List", systemImage: "plus.circle")
-                                }
-                            }
+                    } else {
+                        Button {
+                            vm.toggleMyList(for: similar)
+                        } label: {
+                            Label("Add to My List", systemImage: "plus.circle")
                         }
                     }
                 }
-                .padding(.horizontal, 16)
             }
         }
+        .padding(.horizontal, 20)
+        .padding(.top, 12)
     }
 }

@@ -33,6 +33,9 @@ enum VelvetColors {
 }
 
 extension Color {
+    static let orbitInk = Color(hex: 0x080B12)
+    static let orbitMint = Color(hex: 0xA4F5DE)
+
     init(hex: UInt32) {
         self.init(
             .sRGB,

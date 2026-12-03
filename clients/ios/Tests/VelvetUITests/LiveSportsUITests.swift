@@ -10,7 +10,7 @@ final class LiveSportsUITests: XCTestCase {
         request.timeoutInterval = 2
         guard (try? await URLSession.shared.data(for: request)) != nil else { throw XCTSkip("Run scripts/live-tv-fixture.py first.") }
         XCUIDevice.shared.orientation = .portrait
-        app.launchArguments = ["-VelvetDeepLink", "velvet://tab/sports", "-stream_sources", "",
+        app.launchArguments = ["-VelvetDeepLink", "velvet-orbit://tab/sports", "-stream_sources", "",
                                "-sync_url", "http://127.0.0.1:18881", "-sync_token", "fixture-only",
                                "-sync_enabled", "NO", "-active_profile_id", "test-sports", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
         if name.contains("ForegroundAudioInterruption") { app.launchArguments.append("-VelvetTestAudioInterruption") }

@@ -1,10 +1,7 @@
 import SwiftUI
 import SwiftData
 
-/// Home — "what do I want to watch", instantly. Hero billboard (~62% screen
-/// height, rotating through the featured pool) over Continue Watching, My List,
-/// and the user-ordered TMDB discovery rows. A touch-first port of the Android
-/// ui/home/HomeScreen.kt.
+/// Profile-scoped discovery, resume and playback.
 struct HomeView: View {
     @EnvironmentObject private var container: AppContainer
     @EnvironmentObject private var settings: SettingsStore
@@ -88,7 +85,11 @@ private struct HomeContent: View {
 
     @State private var playTarget: PlayTarget?
     @State private var detailsItem: MediaItem?
-    @State private var scrollOffset: CGFloat = 0
+    @State private var selection = ""
+    @State private var positions: [String: String] = [:]
+    @State private var showCollections = false
+    @State private var showTitles = false
+    @State private var pendingRemoval: HomeCategory?
     @State private var categoryPrompt = ""
     @State private var showCategoryComposer = false
     @State private var playbackQueue: HomeCategory?
@@ -96,10 +97,6 @@ private struct HomeContent: View {
     @State private var queueError: String?
     @State private var queueLoadTask: Task<Void, Never>?
     @EnvironmentObject private var container: AppContainer
-
-    private static let scrollSpace = "homeScroll"
-    /// The wordmark fades out across the first 160pt of scroll (Android parity).
-    private static let wordmarkFadeDistance: CGFloat = 160
 
     // MARK: Derived local rails
 
@@ -111,15 +108,6 @@ private struct HomeContent: View {
         myListRows.compactMap { HomeViewModel.mediaItem(from: $0) }
     }
 
-    /// Live membership for the hero button label — @Query keeps it current the
-    /// instant the user toggles, unlike a one-shot store lookup.
-    private var heroInMyList: Bool {
-        guard let hero = viewModel.hero else { return false }
-        return myListRows.contains {
-            $0.mediaId == hero.id && $0.typeKey == hero.type.rawValue
-        }
-    }
-
     /// Home has literally nothing to show: every TMDB row failed and the local
     /// rails are empty. Friendly retry state instead of a silent blank page.
     private var showUnavailable: Bool {
@@ -127,74 +115,119 @@ private struct HomeContent: View {
             && viewModel.generatedCategories.isEmpty
     }
 
-    private var wordmarkOpacity: Double {
-        Double(max(0, min(1, 1 + scrollOffset / Self.wordmarkFadeDistance)))
+    private var collections: [OrbitCollection] {
+        let watching = continueWatching
+        let saved = myListItems
+        var rows = [OrbitCollection]()
+        if !watching.isEmpty {
+            rows.append(OrbitCollection(id: "resume", title: "Continue Watching",
+                entries: watching.map { OrbitEntry(item: $0.item, resume: $0) }))
+        }
+        let catalog = viewModel.tmdbRows.compactMap { spec -> (RowSpec, [MediaItem])? in
+            guard case .loaded(let items) = viewModel.rowStates[spec.id], !items.isEmpty else { return nil }
+            return (spec, items)
+        }
+        let mixes = orbitMixes(rows: catalog.map { ($0.0.id, $0.1) }, saved: saved, watching: watching.map(\.item))
+        let curated = mixes.map { mix in
+            OrbitCollection(id: "mix:" + mix.id, title: mix.title, entries: mix.items.map { OrbitEntry(item: $0) })
+        }
+        rows.append(contentsOf: curated.prefix(1))
+        if !saved.isEmpty {
+            rows.append(OrbitCollection(id: "saved", title: "My List", entries: saved.map { OrbitEntry(item: $0) }))
+        }
+        for category in viewModel.generatedCategories where !category.items.isEmpty && viewModel.canPlayCategory(category) {
+            rows.append(OrbitCollection(id: "custom:" + category.id, title: category.title,
+                entries: category.items.map { OrbitEntry(item: $0.item, episode: $0) }, category: category))
+        }
+        rows.append(contentsOf: curated.dropFirst())
+        for (spec, items) in catalog where !mixes.contains(where: { $0.id == spec.id }) {
+            rows.append(OrbitCollection(id: spec.id, title: spec.title, entries: items.map { OrbitEntry(item: $0) }))
+        }
+        return rows
     }
 
-    // MARK: Body
-
     var body: some View {
-        GeometryReader { proxy in
-            let screenHeight = proxy.size.height
-                + proxy.safeAreaInsets.top
-                + proxy.safeAreaInsets.bottom
-            let wideLayout = proxy.size.width >= 600
-            // Tablet artwork follows the window's width so portrait browsing
-            // still leaves room for the rails below the billboard.
-            let heroHeight = wideLayout
-                ? min(580, max(380, proxy.size.width * 9 / 16), screenHeight * 0.7)
-                : screenHeight * 0.62
-            ZStack(alignment: .topLeading) {
-                if showUnavailable {
-                    HomeUnavailableView { viewModel.retryFailedRows() }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    ScrollView(.vertical, showsIndicators: false) {
-                        VStack(alignment: .leading, spacing: 0) {
-                            HeroBillboard(
-                                hero: viewModel.hero,
-                                inMyList: heroInMyList,
-                                height: heroHeight,
-                                wideLayout: wideLayout,
-                                onPlay: {
-                                    if let hero = viewModel.hero {
-                                        playTarget = viewModel.playTarget(for: hero)
-                                    }
-                                },
-                                onToggleMyList: {
-                                    if let hero = viewModel.hero {
-                                        viewModel.toggleMyList(hero)
-                                    }
-                                }
-                            )
-                            rows
-                        }
-                        .padding(.bottom, 24)
-                        .background(
-                            GeometryReader { g in
-                                Color.clear.preference(
-                                    key: HomeScrollOffsetKey.self,
-                                    value: g.frame(in: .named(Self.scrollSpace)).minY
-                                )
-                            }
-                        )
-                    }
-                    .coordinateSpace(name: Self.scrollSpace)
-                    .onPreferenceChange(HomeScrollOffsetKey.self) { scrollOffset = $0 }
-                    .refreshable { await viewModel.refresh() }
+        let rows = collections
+        let active = rows.first { $0.id == selection } ?? rows.first
+        ZStack(alignment: .top) {
+            Color.orbitInk.ignoresSafeArea()
+            if let active, let entry = active.entries.first(where: { $0.id == positions[active.id] }) ?? active.entries.first {
+                OrbitDeck(collection: active, entry: entry,
+                    listed: myListRows.contains { $0.mediaId == entry.item.id && $0.typeKey == entry.item.type.rawValue },
+                    select: { card in
+                        selection = active.id
+                        positions[active.id] = card.id
+                    },
+                    details: { detailsItem = entry.item },
+                    play: {
+                        playbackQueue = nil
+                        playTarget = entry.resume?.target ?? entry.episode.map(categoryTarget) ?? viewModel.playTarget(for: entry.item)
+                    },
+                    save: { viewModel.toggleMyList(entry.item) },
+                    showTitles: { showTitles = true }, showCollections: { showCollections = true },
+                    queue: { shuffle in
+                        if let category = active.category { startCategory(category, shuffle: shuffle) }
+                    }, remove: { pendingRemoval = active.category })
+                    .id(active.id)
                     .ignoresSafeArea(edges: .top)
-                }
-                wordmark
+                    .sheet(isPresented: $showTitles) {
+                        OrbitTitles(collection: active, current: entry.id) { card in
+                            selection = active.id
+                            positions[active.id] = card.id
+                            showTitles = false
+                        } actions: { card in
+                            if let resume = card.resume {
+                                continueWatchingMenu(for: resume)
+                            } else if active.id == "saved" {
+                                myListMenu(for: card.item)
+                            } else if let episode = card.episode {
+                                Button("Play", systemImage: "play.fill") { playTarget = categoryTarget(episode) }
+                                goToDetailsButton(for: card.item)
+                                myListToggleButton(for: card.item)
+                            } else { standardMenu(for: card.item) }
+                        }
+                    }
+            } else if showUnavailable {
+                HomeUnavailableView { viewModel.retryFailedRows() }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+            HStack(spacing: 10) {
+                Image(systemName: "circle.hexagongrid.circle.fill").foregroundStyle(Color.orbitMint).font(.title2)
+                Text("ORBIT").font(VelvetFont.display(19, .bold)).tracking(4)
+                Spacer()
+                Button { showCollections = true } label: {
+                    Image(systemName: "square.stack.3d.up").frame(width: 44, height: 44)
+                        .background(.ultraThinMaterial, in: Circle())
+                }.accessibilityLabel("Collections")
+                Button { settings.profilePickerRequested = true } label: {
+                    ProfileAvatar(profile: profiles.activeProfile, diameter: 37).frame(width: 44, height: 44)
+                }.accessibilityLabel("Switch profile")
+            }.buttonStyle(.plain).padding(.horizontal, 19).padding(.top, 4)
+        }
+        .sheet(isPresented: $showCollections) {
+            OrbitLibrary(rows: rows, current: active?.id, select: { id in
+                selection = id
+                showCollections = false
+            }, create: {
+                viewModel.categoryError = nil
+                showCategoryComposer = true
+            }, remove: { pendingRemoval = $0 }, refresh: { await viewModel.refresh() })
+            .sheet(isPresented: $showCategoryComposer) { categoryComposer }
+            .confirmationDialog("Delete this collection?", isPresented: removalPresented, presenting: pendingRemoval) { category in
+                Button("Delete " + category.title, role: .destructive) { viewModel.removeCategory(category.id) }
+            }
+        }
+        .confirmationDialog("Delete this collection?", isPresented: Binding(
+            get: { !showCollections && pendingRemoval != nil },
+            set: { if !$0 { pendingRemoval = nil } }), presenting: pendingRemoval) { category in
+            Button("Delete " + category.title, role: .destructive) { viewModel.removeCategory(category.id) }
         }
         .navigationDestination(for: MediaItem.self) { item in
             DetailsView(item: item)
         }
         .navigationDestination(item: $detailsItem) { item in
             DetailsView(item: item)
-        }
-        .sheet(isPresented: $showCategoryComposer) {
-            categoryComposer
         }
         .overlay {
             if queueLoading {
@@ -222,101 +255,8 @@ private struct HomeContent: View {
         .playerPresenter(item: $playTarget, queue: $playbackQueue)
     }
 
-    /// Top bar — profile avatar (re-opens the picker on tap) + "VELVET" wordmark,
-    /// fading together as you scroll. Only the avatar takes hits.
-    private var wordmark: some View {
-        HStack(spacing: 10) {
-            Button {
-                // Re-open "Who's watching?" on demand (spec §38) — forces the
-                // picker even with a single profile, unlike the launch gate.
-                settings.profilePickerRequested = true
-            } label: {
-                ProfileAvatar(profile: profiles.activeProfile, diameter: 30)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Switch profile")
-
-            Text("VELVET")
-                .font(VelvetFont.display(18, .bold))
-                .tracking(5)
-                .foregroundStyle(VelvetColors.textPrimary)
-                .allowsHitTesting(false)
-        }
-        .padding(.leading, 16)
-        .padding(.top, 8)
-        .opacity(wordmarkOpacity)
-    }
-
-    // MARK: Rows
-
-    @ViewBuilder
-    private var rows: some View {
-        if !continueWatching.isEmpty {
-            ContinueWatchingRow(
-                entries: continueWatching,
-                onResume: { playTarget = $0 }
-            ) { entry in
-                continueWatchingMenu(for: entry)
-            }
-        }
-        if !myListItems.isEmpty {
-            HomeRow(title: "My List", style: .poster, state: .loaded(myListItems)) { item in
-                myListMenu(for: item)
-            }
-        }
-        ForEach(viewModel.generatedCategories) { category in
-            categoryRow(category, removable: true)
-        }
-        Button {
-            viewModel.categoryError = nil
-            showCategoryComposer = true
-        } label: {
-            Label("Make a category", systemImage: "sparkles")
-                .font(VelvetFont.body(14, .semibold))
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
-                .background(VelvetColors.cardPlaceholder, in: Capsule())
-        }
-        .padding(.horizontal, 16)
-        .padding(.top, 22)
-        ForEach(viewModel.tmdbRows) { spec in
-            HomeRow(
-                title: spec.title,
-                style: spec.style,
-                state: viewModel.rowStates[spec.id] ?? .loading
-            ) { item in
-                standardMenu(for: item)
-            }
-        }
-    }
-
-    private func categoryRow(_ category: HomeCategory, removable: Bool = false) -> some View {
-        HomeCategoryRow(category: category, onPlay: { entry in
-            guard viewModel.canPlayCategory(category) else { return }
-            playbackQueue = nil
-            playTarget = categoryTarget(entry)
-        }, onPlayAll: {
-            startCategory(category, shuffle: false)
-        }, onShuffle: {
-            startCategory(category, shuffle: true)
-        }) { entry in
-            Button {
-                guard viewModel.canPlayCategory(category) else { return }
-                playTarget = categoryTarget(entry)
-            } label: { Label("Play", systemImage: "play.fill") }
-            Button { detailsItem = entry.item } label: {
-                Label(entry.type == .show ? "Go to show" : "Go to movie", systemImage: "info.circle")
-            }
-            Button { viewModel.toggleMyList(entry.item) } label: {
-                Label(viewModel.isInMyList(entry.item) ? "Remove from My List" : "Add to My List",
-                      systemImage: "plus")
-            }
-            if removable {
-                Button(role: .destructive) { viewModel.removeCategory(category.id) } label: {
-                    Label("Remove category", systemImage: "trash")
-                }
-            }
-        }
+    private var removalPresented: Binding<Bool> {
+        Binding(get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } })
     }
 
     private func startCategory(_ category: HomeCategory, shuffle: Bool) {
@@ -377,6 +317,10 @@ private struct HomeContent: View {
             .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { showCategoryComposer = false } } }
             .onChange(of: viewModel.isGeneratingCategory) { wasGenerating, isGenerating in
                 if wasGenerating && !isGenerating && viewModel.categoryError == nil {
+                    if let category = viewModel.generatedCategories.first {
+                        selection = "custom:" + category.id
+                    }
+                    showCollections = false
                     categoryPrompt = ""
                     showCategoryComposer = false
                 }
@@ -512,12 +456,5 @@ private struct HomeUnavailableView: View {
         }
         .multilineTextAlignment(.center)
         .padding(.horizontal, 32)
-    }
-}
-
-private struct HomeScrollOffsetKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = nextValue()
     }
 }

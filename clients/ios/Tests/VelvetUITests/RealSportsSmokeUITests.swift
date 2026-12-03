@@ -14,7 +14,7 @@ import XCTest
             // No temporary server, token, or profile is persisted on the device.
             id = existingID
             sportID = environment["VELVET_SPORTS_EXISTING_SPORT_ID"] ?? "basketball"
-            app.launchArguments = ["-VelvetDeepLink", "velvet://tab/sports"]
+            app.launchArguments = ["-VelvetDeepLink", "velvet-orbit://tab/sports"]
         } else {
             let base = environment["VELVET_SPORTS_TEST_BASE"] ?? "http://127.0.0.1:18881"
             var request = URLRequest(url: URL(string: base + "/test/status")!)
@@ -31,7 +31,7 @@ import XCTest
             let event = try XCTUnwrap(events.first(where: { ($0["title"] as? String)?.contains("Cavaliers") == true }) ?? events.first)
             id = try XCTUnwrap(event["id"] as? String)
             sportID = event["sportId"] as? String ?? ""
-            app.launchArguments = ["-VelvetDeepLink", "velvet://tab/sports", "-stream_sources", "", "-sync_url", base,
+            app.launchArguments = ["-VelvetDeepLink", "velvet-orbit://tab/sports", "-stream_sources", "", "-sync_url", base,
                                    "-sync_token", "fixture-only", "-sync_enabled", "NO", "-active_profile_id", "test-sports-real"]
         }
         XCUIDevice.shared.orientation = .portrait

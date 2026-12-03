@@ -6,6 +6,8 @@ options:
   createIntermediateGroups: true
 settings:
   base:
+    # Xcode 27 links the older WebKit Swift overlay when targeting pre-18.4 simulators.
+    "IPHONEOS_DEPLOYMENT_TARGET[sdk=iphonesimulator*]": "18.5"
     CODE_SIGNING_ALLOWED: NO
     CODE_SIGNING_REQUIRED: NO
     CODE_SIGN_IDENTITY: ""
@@ -29,7 +31,7 @@ targets:
     info:
       path: Velvet/Info.plist
       properties:
-        CFBundleDisplayName: Velvet
+        CFBundleDisplayName: Velvet Orbit
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         ITSAppUsesNonExemptEncryption: false
@@ -53,13 +55,13 @@ targets:
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
         CFBundleURLTypes:
-          - CFBundleURLName: tv.velvet.ios
+          - CFBundleURLName: tv.velvet.ios.orbit
             CFBundleURLSchemes:
-              - velvet
+              - velvet-orbit
         UIViewControllerBasedStatusBarAppearance: true
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: tv.velvet.ios
+        PRODUCT_BUNDLE_IDENTIFIER: tv.velvet.ios.orbit
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.10"
         CURRENT_PROJECT_VERSION: 1
@@ -75,7 +77,7 @@ targets:
       - target: Velvet
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: tv.velvet.ios.uitests
+        PRODUCT_BUNDLE_IDENTIFIER: tv.velvet.ios.orbit.uitests
         GENERATE_INFOPLIST_FILE: YES
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.10"
@@ -89,7 +91,7 @@ targets:
       - target: Velvet
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: tv.velvet.ios.tests
+        PRODUCT_BUNDLE_IDENTIFIER: tv.velvet.ios.orbit.tests
         GENERATE_INFOPLIST_FILE: YES
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.10"
