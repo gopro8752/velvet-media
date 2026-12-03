@@ -708,7 +708,7 @@ class HomeViewModel(container: AppContainer) : ViewModel() {
     /** Prefer row data for imagery (no backdrop flicker), details data for the rest. */
     private fun mergeHero(base: MediaItem, enriched: MediaItem): MediaItem = base.copy(
         title = enriched.title.ifBlank { base.title },
-        year = base.year ?: enriched.year,
+        year = enriched.year ?: base.year,
         posterUrl = base.posterUrl ?: enriched.posterUrl,
         backdropUrl = base.backdropUrl ?: enriched.backdropUrl,
         logoUrl = enriched.logoUrl ?: base.logoUrl,

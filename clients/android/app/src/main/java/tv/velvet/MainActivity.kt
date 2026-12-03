@@ -451,6 +451,7 @@ private fun VelvetNavHost(onOpenProfilePicker: () -> Unit, onExit: () -> Unit, l
                     onItemClick = { item -> openDetails(item.type, item.id) },
                     onPlay = { target -> navController.navigate(Routes.player(target)) },
                     onProfile = onOpenProfilePicker,
+                    onSearch = { navigateTab(Routes.SEARCH) },
                     launcherRequest = homeLauncherRequest?.forEntry(pageEntry.id),
                     onLauncherRequestHandled = {
                         if (homeLauncherRequest?.entryId == pageEntry.id) homeLauncherRequest = null

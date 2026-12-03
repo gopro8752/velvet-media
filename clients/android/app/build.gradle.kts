@@ -12,7 +12,7 @@ android {
     compileSdkMinor = 2
 
     defaultConfig {
-        applicationId = "tv.velvet"
+        applicationId = "tv.velvet.orbit"
         minSdk = 26
         targetSdk = 35
         versionCode = 41

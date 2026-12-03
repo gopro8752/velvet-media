@@ -10,10 +10,10 @@ class BuildIdentityTest {
 
     @Test fun betaUsesSeparateInstallIdentity() {
         if (BuildConfig.RECOVERY_BETA) {
-            assertEquals("tv.velvet.beta", BuildConfig.APPLICATION_ID)
+            assertEquals("tv.velvet.orbit.beta", BuildConfig.APPLICATION_ID)
             assertTrue(BuildConfig.VERSION_NAME.endsWith("-beta"))
         } else {
-            assertEquals("tv.velvet", BuildConfig.APPLICATION_ID)
+            assertEquals("tv.velvet.orbit", BuildConfig.APPLICATION_ID)
             assertFalse(BuildConfig.VERSION_NAME.endsWith("-beta"))
         }
     }
