@@ -157,42 +157,24 @@ internal fun OrbitHome(
                         color = Color.White.copy(.74f))
                 }
             }
-            var longSelect by remember { mutableStateOf(false) }
             // The deck stays focused while its contents move, including during network refreshes.
             Box(Modifier.align(Alignment.BottomCenter).padding(bottom = 24.dp)
                 .fillMaxWidth().height(143.dp)
                 .focusRequester(deck).onFocusChanged { focused = it.isFocused }
                 .onPreviewKeyEvent { event ->
-                    val key = event.nativeKeyEvent
-                    if (key.keyCode == Key.KEYCODE_DPAD_CENTER || key.keyCode == Key.KEYCODE_ENTER) {
-                        if (event.type == KeyEventType.KeyDown) {
-                            if (key.repeatCount == 0) longSelect = false
-                            if (key.isLongPress) longSelect = true
-                        } else if (!key.isCanceled) {
-                            val duration = key.eventTime - key.downTime
-                            if (longSelect || duration >= android.view.ViewConfiguration.getLongPressTimeout()) {
-                                play.requestFocus()
-                            } else {
-                                activate(false)
-                            }
-                        }
-                        return@onPreviewKeyEvent true
-                    }
                     if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                     when (event.nativeKeyEvent.keyCode) {
                         Key.KEYCODE_DPAD_UP -> if (currentRow() == 0) play.requestFocus() else move(currentRow() - 1)
                         Key.KEYCODE_DPAD_DOWN -> move(currentRow() + 1)
                         Key.KEYCODE_DPAD_LEFT -> step(-1)
                         Key.KEYCODE_DPAD_RIGHT -> step(1)
-                        Key.KEYCODE_MENU -> directory = !directory
                         Key.KEYCODE_MEDIA_PLAY, Key.KEYCODE_MEDIA_PLAY_PAUSE -> if (event.nativeKeyEvent.repeatCount == 0) activate(true)
                         else -> return@onPreviewKeyEvent false
                     }
                     true
                 }
                 .semantics { contentDescription = "${shelf.title}, ${item.title}, ${index+1} of ${shelf.items.size}" }
-                .combinedClickable(interactionSource = null, indication = null,
-                    onLongClick = { play.requestFocus() }, onClick = { activate(false) })) {
+                .orbitSelectable(click = { activate(false) }, hold = { play.requestFocus() })) {
                 OrbitDeck(shelves, row, index, focused)
             }
             if (directory) OrbitDirectory(shelves, row, close = { directory = false }) {

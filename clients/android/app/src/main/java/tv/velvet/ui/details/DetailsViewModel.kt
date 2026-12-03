@@ -69,13 +69,6 @@ class DetailsViewModel(
             .map { it ?: DEFAULT_PROFILE_ID }
             .stateIn(viewModelScope, SharingStarted.Eagerly, DEFAULT_PROFILE_ID)
 
-    /**
-     * Initial d-pad focus goes to the Play button once per backstack entry — the flag
-     * survives the round trip to the Player so returning doesn't yank focus (and the
-     * LazyColumn scroll) away from the episode the user was on.
-     */
-    var initialFocusPlaced = false
-
     private val _state = MutableStateFlow(DetailsUiState())
     val state: StateFlow<DetailsUiState> = _state.asStateFlow()
 
