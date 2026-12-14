@@ -222,6 +222,13 @@ async fn serve() -> anyhow::Result<()> {
             format!("http://127.0.0.1:{}", cfg.port),
         )?)
         .merge(stream::router(stream_state));
+    let app = match std::env::var("VELVET_LAN_BASE_URL") {
+        Ok(url) if !url.trim().is_empty() => {
+            let lan = resolver::LanBase::parse(&url).context("invalid VELVET_LAN_BASE_URL")?;
+            app.layer(axum::Extension(lan))
+        }
+        _ => app,
+    };
 
     let addr = format!("{}:{}", cfg.bind, cfg.port);
     let listener = tokio::net::TcpListener::bind(&addr).await.context("bind")?;

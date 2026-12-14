@@ -29,6 +29,8 @@ You need Docker with Compose, an NNTP provider, a Newznab-compatible indexer, an
 
 4. Enter the reachable backend URL and shared token in each Velvet client. The Compose example binds only to host loopback. Configure your own HTTPS reverse proxy or trusted network access and set `VELVET_PUBLIC_BASE_URL` to the address clients actually use.
 
+For access from multiple networks, set `VELVET_PUBLIC_BASE_URL` to the public HTTPS address that your remote devices use. An optional `VELVET_LAN_BASE_URL` lets devices configured with a direct local address keep video on your LAN. The resolver and Send to TV choose the local address only when the request host and port match that configured address. Preserve the public Host header at your reverse proxy. To check your setup, request a movie through each address and verify the returned stream URLs work directly from that network.
+
 The shared token protects supported app APIs; it is not a blanket access-control layer for every media URL. Stream links must remain reachable by the player, so treat them as private. Protect the service at your network or reverse proxy when exposing it remotely.
 
 Provider limits belong to your provider plan. Set `NNTP_CONNS` accordingly; idle reusable connections do not consume the dashboard's *busy* connection count.

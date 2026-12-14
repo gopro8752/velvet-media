@@ -424,6 +424,44 @@ use axum::response::IntoResponse;
 use axum::Json;
 use serde_json::json;
 
+/// Optional direct address for clients that query over the LAN. Never build a
+/// media URL from a client header. Host can only select an exact, configured
+/// authority. Proxied and unknown hosts always fall back to the public URL.
+#[derive(Clone)]
+pub(crate) struct LanBase {
+    authority: String,
+    base: String,
+}
+
+impl LanBase {
+    pub(crate) fn parse(base: &str) -> Option<Self> {
+        let base = base.trim().trim_end_matches('/');
+        let uri = base.parse::<axum::http::Uri>().ok()?;
+        let authority = uri.authority()?.as_str();
+        if !matches!(uri.scheme_str(), Some("http" | "https"))
+            || authority.contains('@')
+            || base.contains(['?', '#'])
+        {
+            return None;
+        }
+        Some(Self { authority: authority.to_owned(), base: base.to_owned() })
+    }
+}
+
+pub(crate) fn stream_base<'a>(
+    public: &'a str,
+    lan: Option<&'a axum::Extension<LanBase>>,
+    headers: &axum::http::HeaderMap,
+) -> &'a str {
+    if let Some(axum::Extension(lan)) = lan {
+        let host = headers.get(axum::http::header::HOST).and_then(|h| h.to_str().ok());
+        if host.is_some_and(|h| h.eq_ignore_ascii_case(&lan.authority)) {
+            return &lan.base;
+        }
+    }
+    public
+}
+
 /// State for the resolver endpoints: registers NZBs with the range server and
 /// knows the public URL to build stream links against.
 #[derive(Clone)]
@@ -497,8 +535,11 @@ async fn query_indexers(
 /// is `tt123` for movies or `tt123:season:episode` for series (with `.json`).
 async fn streams(
     State(st): State<ResolverState>,
+    lan: Option<axum::Extension<LanBase>>,
+    headers: axum::http::HeaderMap,
     Path((kind, id)): Path<(String, String)>,
 ) -> impl IntoResponse {
+    let base = stream_base(&st.public_base, lan.as_ref(), &headers).trim_end_matches('/');
     let id = id.strip_suffix(".json").unwrap_or(&id);
     let parts: Vec<&str> = id.split(':').collect();
     // Two id forms: `tt123[:s:e]` (imdb) and `tmdb:299939[:s:e]` — the apps send
@@ -547,7 +588,7 @@ async fn streams(
     for (r, stream_id) in results.into_iter().zip(ids) {
         warm_candidates.push(crate::warm::WarmCandidate { sid: stream_id.clone(), title: r.title.clone(), size: r.size });
         let readiness = st.stream.source_readiness(&stream_id);
-        let url = format!("{}/stream/{}", st.public_base.trim_end_matches('/'), stream_id);
+        let url = format!("{base}/stream/{stream_id}");
         let quality = crate::release::quality(&r.title).unwrap_or("");
         let item = json!({
             "name": format!("Velvet{}", if quality.is_empty() { String::new() } else { format!(" {quality}") }),
@@ -577,7 +618,8 @@ async fn streams(
         sources = out.len(),
         "stream discovery complete"
     );
-    Json(json!({ "streams": out }))
+    // The same identifier can resolve through different configured origins.
+    ([(axum::http::header::CACHE_CONTROL, "private, no-store")], Json(json!({ "streams": out })))
 }
 
 fn readiness_rank(status: &str) -> u8 {
@@ -870,6 +912,26 @@ mod tests {
             results.iter().map(|r| r.indexer.as_str()).collect::<Vec<_>>(),
             ["first", "second"]
         );
+    }
+
+    #[test]
+    fn only_an_exact_local_authority_selects_the_direct_stream_origin() {
+        use axum::http::{HeaderMap, header::HOST};
+        let public = "https://media.example.org";
+        let lan = axum::Extension(LanBase::parse("http://test.local:8800/prefix/").unwrap());
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-host", "test.local:8800".parse().unwrap());
+        assert_eq!(stream_base(public, Some(&lan), &headers), public);
+        for host in ["media.example.org", "test.local", "test.local:8801", "test.local.evil.invalid:8800"] {
+            headers.insert(HOST, host.parse().unwrap());
+            assert_eq!(stream_base(public, Some(&lan), &headers), public);
+        }
+        headers.insert(HOST, "TEST.local:8800".parse().unwrap());
+        assert_eq!(stream_base(public, None, &headers), public);
+        assert_eq!(stream_base(public, Some(&lan), &headers), "http://test.local:8800/prefix");
+        for malformed in ["", "file://test.local", "https://user@test.local", "https://test.local/?key=x"] {
+            assert!(LanBase::parse(malformed).is_none());
+        }
     }
 
     #[test]

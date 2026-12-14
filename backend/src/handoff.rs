@@ -527,14 +527,16 @@ async fn no_cache(req: Request, next: Next) -> Response {
 async fn presence(State(s): State<Shared>, Json(p): Json<Presence>) -> Result<Json<Value>> {
     s.store.lock().unwrap().presence(p, now()).map(Json)
 }
-async fn receivers(State(s): State<Shared>) -> Json<Value> {
+async fn receivers(
+    State(s): State<Shared>,
+    lan: Option<axum::Extension<crate::resolver::LanBase>>,
+    headers: axum::http::HeaderMap,
+) -> Json<Value> {
     let mut store = s.store.lock().unwrap();
     let n = now();
     store.prune(n);
-    // Resolver links may use the LAN address while sync uses a public tunnel.
-    // Advertise the configured resolver base, never a client/Host header value,
-    // so senders can identify the exact registered source across those aliases.
-    Json(json!({"protocolVersion":2,"serverNow":n,"streamBaseURL":s.stream_base_url,"receivers":store.list(n)}))
+    let base = crate::resolver::stream_base(&s.stream_base_url, lan.as_ref(), &headers);
+    Json(json!({"protocolVersion":2,"serverNow":n,"streamBaseURL":base,"receivers":store.list(n)}))
 }
 async fn create(State(s): State<Shared>, Json(c): Json<Create>) -> Result<Json<Value>> {
     if !c.valid() {
