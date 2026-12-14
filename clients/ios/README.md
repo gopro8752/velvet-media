@@ -4,9 +4,10 @@ A native SwiftUI client for a self-hosted Velvet backend. The public source cont
 
 ## Build in Simulator
 
-Requirements: a recent full Xcode installation with an iOS Simulator SDK, XcodeGen, and internet access for Swift Package Manager dependencies. The deployment target is iOS 17.0.
+Install Xcode with the iOS Simulator SDK, XcodeGen and Rust via rustup. Package resolution needs internet access. Xcode builds [Velvet Core](../../backend/core/README.md) automatically. For an Intel simulator, also install the x86_64-apple-ios target. The deployment target is iOS 17.0.
 
 ```sh
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 xcodegen generate
 xcodebuild -project Velvet.xcodeproj -scheme Velvet \
   -configuration Debug -destination 'generic/platform=iOS Simulator' \
@@ -30,6 +31,8 @@ A configured recovery-enabled backend receives small playback-position heartbeat
 Established playback receives bounded retries before changing releases. After 30 seconds of continuously advancing video, the automatic source-switch budget renews without reusing failed releases. Startup still has a short deadline. Repair and alternative playback remain best-effort: a release with insufficient parity or incompatible alternate encoding cannot be guaranteed seamless.
 
 ## Tests
+
+Run `python3 ../tvos/scripts/ui-fixture.py` for the native layout tests on a simulator. They use a synthetic catalog on loopback with sync disabled.
 
 The `VelvetTests` and `VelvetUITests` targets run through Xcode. Local fixture scripts live in `scripts/`, with startup behavior checks in `Tests/sports-playback-startup.test.mjs`:
 

@@ -147,14 +147,21 @@ final class PlaybackRecoveryPlayerTests: XCTestCase {
         return try JSONDecoder().decode(Metrics.self, from: data)
     }
 
-    func testHungFirstSourceReachesHealthyPlaybackWithinTenSecondsOfMediaRequest() async throws {
+    func testHungFirstSourceReachesHealthyPlaybackWithinFiveSecondsOfMediaRequest() async throws {
         let model = start(sources: ["hang", "b"])
         await waitUntil { self.isPlaying(model, source: "b") }
         let playedAt = Date().timeIntervalSince1970
         let events = try await metrics().events
         let first = try XCTUnwrap(events.first(where: { $0.source == "hang" && $0.method == "GET" }))
         XCTAssertNotNil(events.first(where: { $0.source == "b" && $0.method == "GET" }))
-        XCTAssertLessThan(playedAt - first.at, 10.0, "Startup recovery must be bounded from the actual first media request.")
+        print("Startup recovery to advancing video in \(playedAt - first.at) seconds")
+        XCTAssertLessThan(playedAt - first.at, 5.0, "Startup recovery must be bounded from the actual first media request.")
+    }
+
+    func testOnlySourceCanStartAfterShortDeadline() async throws {
+        let model = start(sources: ["slow"])
+        await waitUntil { self.isPlaying(model, source: "slow") }
+        XCTAssertNil(model.errorMessage)
     }
 
     func testStartupTraversesSixUnavailableSourcesBeforeHealthySeventh() async throws {

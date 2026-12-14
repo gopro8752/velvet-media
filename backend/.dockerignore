@@ -15,3 +15,12 @@
 !admin/*.js
 !LICENSE
 !THIRD_PARTY_NOTICES.md
+
+!core/
+!core/Cargo.toml
+!core/src/
+!core/src/*.rs
+!core/ffi/
+!core/ffi/Cargo.toml
+!core/ffi/src/
+!core/ffi/src/*.rs

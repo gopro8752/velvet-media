@@ -12,12 +12,27 @@ const assets = path.resolve(__dirname, '../admin');
 const output = process.env.VELVET_UI_TEST_OUTPUT || fs.mkdtempSync(path.join(os.tmpdir(), 'velvet-admin-ui-'));
 const stamp = Date.UTC(2026, 9, 22, 18);
 const sample = () => ({
-  available: true, scope: 'beta', coverage:{droppedEvents:0,titleLimit:50,sessionLimit:200}, firstEventAt: stamp-86400000, lastEventAt: stamp,
-  summary: {watches:4,watchedMs:7200000,providerRescuedArticles:24,providerRescuedBytes:12582912,par2Jobs:5,par2Succeeded:3,par2Failed:1,par2Cancelled:1,par2Pending:0,par2RecoveredBytes:8388608,repairDownloadBytes:1073741824,playbacksUsingRepairedBytes:1,playbacksUsingProviderRescue:3,preparedOnlyJobs:1,repairP50Ms:1800,repairP95Ms:12000,sourceSwitches:2,sourceSwitchAttempts:5,automaticSwitches:1,automaticSwitchAttempts:4,manualSwitches:1,manualSwitchAttempts:1,unclassifiedSwitches:0,avgSwitchesPerWatch:.5,zeroSwitchWatches:2,startupP50Ms:1200,startupP95Ms:7500,bufferedMs:6000,bufferRatioPct:.08,bufferEvents:2,rebufferedMs:4000,rebufferCount:1,deadlineMisses:0,failedViewerReads:1,aheadCompletedJobs:2,foregroundCompletedJobs:1},
-  reasons:[{reason:'insufficient_parity',count:1}],
-  daily:[{date:'2026-10-20',observed:false,providerRescuedArticles:0,par2Succeeded:0,par2Failed:0,sourceSwitches:0,watches:0},{date:'2026-10-21',providerRescuedArticles:12,par2Succeeded:2,par2Failed:0,sourceSwitches:1,watches:2},{date:'2026-10-22',providerRescuedArticles:12,par2Succeeded:1,par2Failed:1,sourceSwitches:1,watches:2}],
-  titles:[{id:'show',title:'An ordinary episode',kind:'tv',season:1,episode:2,watches:3,playedMs:3600000,playbacksUsingRepairedBytes:1,providerRescuedArticles:20,par2Succeeded:3,par2Failed:1,sourceSwitches:2,automaticSwitches:1,manualSwitches:1,avgSwitchesPerWatch:2/3,bufferedMs:6000,bufferRatioPct:.1},{id:'movie',title:'A quiet movie',kind:'movie',watches:1,playedMs:3600000,playbacksUsingRepairedBytes:0,providerRescuedArticles:4,par2Succeeded:0,par2Failed:0,sourceSwitches:0,automaticSwitches:0,manualSwitches:0,avgSwitchesPerWatch:0,bufferedMs:0,bufferRatioPct:0}],
-  sessions:[{id:'s1',title:'An ordinary episode',kind:'tv',profileName:'Test viewer',deviceName:'Test Shield',startedAt:stamp,playedMs:1200000,state:'ended',sourceSwitches:2,automaticSwitches:1,manualSwitches:1,providerRescuedArticles:20,par2Succeeded:3,par2Failed:1,usedRepairedBytes:true,bufferedMs:6000,startupMs:1200,events:[{id:'e1',timestamp:stamp+1000,type:'par2_succeeded',outcome:'success',bytes:8388608,durationMs:1800},{id:'e2',timestamp:stamp+2000,type:'repaired_bytes_served',outcome:'delivered',bytes:524288},{id:'e3',timestamp:stamp+3000,type:'par2_failed',outcome:'failed',reason:'insufficient_parity'},{id:'e4',timestamp:stamp+4000,type:'automatic_switch',outcome:'success'}]}]
+  available:true, scope:'server', sourceCollectionStartedAt:stamp-86400000,
+  coverage:{droppedEvents:0,titleLimit:50,sessionLimit:200},firstEventAt:stamp-86400000,lastEventAt:stamp,
+  summary:{watches:4,watchedMs:7200000,sourcesRejected:1,sourcesSkipped:3,sessionsWithSkips:2,sessionsWithFailedReads:1,
+    sourceSwitches:2,sourceSwitchAttempts:5,automaticSwitches:1,automaticSwitchAttempts:4,manualSwitches:1,
+    manualSwitchAttempts:1,unclassifiedSwitches:0,avgSwitchesPerWatch:.5,zeroSwitchWatches:2,startupP50Ms:1200,
+    startupP95Ms:7500,bufferedMs:6000,bufferRatioPct:.08,bufferEvents:2,rebufferedMs:4000,rebufferCount:1,seekCount:4},
+  reasons:[{reason:'article_missing',count:1}],
+  daily:[{date:'2026-10-20',observed:false,sourcesRejected:null,sourcesSkipped:null,sourceSwitches:0,watches:0},
+    {date:'2026-10-21',sourcesRejected:1,sourcesSkipped:2,sourceSwitches:1,watches:2},
+    {date:'2026-10-22',sourcesRejected:0,sourcesSkipped:2,sourceSwitches:1,watches:2}],
+  titles:[{id:'show',title:'An ordinary episode',kind:'tv',season:1,episode:2,watches:3,playedMs:3600000,
+    rebufferCount:1,rebufferedMs:4000,sourceSwitchAttempts:5,sourceSwitches:2,automaticSwitches:1,
+    manualSwitches:1,avgSwitchesPerWatch:2/3,bufferedMs:6000,bufferRatioPct:.1},
+    {id:'movie',title:'A quiet movie',kind:'movie',watches:1,playedMs:3600000,sourceSwitchAttempts:0,
+    rebufferCount:0,rebufferedMs:0,sourceSwitches:0,automaticSwitches:0,manualSwitches:0,avgSwitchesPerWatch:0,bufferedMs:0,bufferRatioPct:0}],
+  sessions:[{id:'s1',title:'An ordinary episode',kind:'tv',profileName:'Test viewer',deviceName:'Test Shield',
+    startedAt:stamp,playedMs:1200000,state:'ended',sourceSwitches:2,automaticSwitches:1,manualSwitches:1,
+    sourceSwitchAttempts:5,rebufferedMs:4000,rebufferCount:1,bufferedMs:6000,startupMs:1200,events:[
+    {timestamp:stamp+1000,type:'source_skipped',reason:'known_bad'},
+    {timestamp:stamp+2000,type:'stream_read_failed',reason:'article_missing'},
+    {timestamp:stamp+3000,type:'legacy_event',reason:'secret'}]}]
 });
 const report = {coverage:{collectionStartedAt:stamp-86400000,playbackStartedAt:stamp-86400000,capacitySampleCount:200,retentionDays:90},range:{observedDays:2},summary:{},quality:{},titles:[],sessions:[],devices:[]};
 let mode='sample', calls=[];
@@ -28,10 +43,10 @@ const server = http.createServer((req,res) => {
   if(url.pathname==='/admin/api/live') return json({capacity:{capacity:10,free:10,busy:0,idle:0,unused:10},activeSessions:[]});
   if(url.pathname==='/admin/api/recovery') {
     if(mode==='error'){res.statusCode=503;return json({error:'The beta backend is offline.'});}
-    if(mode==='empty') return json({available:true,summary:{watches:0,providerRescuedArticles:0,par2Jobs:0,par2Succeeded:0,par2Failed:0,par2Cancelled:0,par2Pending:0,playbacksUsingRepairedBytes:0,sourceSwitches:0,avgSwitchesPerWatch:null},titles:[],sessions:[],daily:[],reasons:[]});
+    if(mode==='empty') return json({available:true,summary:{watches:0,sourcesRejected:0,sourcesSkipped:0,rebufferCount:0,sourceSwitches:0,avgSwitchesPerWatch:null},titles:[],sessions:[],daily:[],reasons:[]});
     if(mode==='unavailable') return json({available:false});
     const data=sample();
-    if(mode==='missing'){delete data.summary.par2Failed;delete data.summary.playbacksUsingRepairedBytes;delete data.summary.sourceSwitches;}
+    if(mode==='missing'){delete data.summary.rebufferCount;delete data.summary.sourcesRejected;delete data.summary.sourceSwitches;}
     if(mode==='hostile'){data.titles[0].title='<img src=x onerror="window.injected=true">';data.reasons[0].reason='<script>window.injected=true</script>';data.sessions[0].events[0].reason='<img src=x onerror="window.injected=true">';}
     return json(data);
   }
@@ -53,16 +68,16 @@ const server = http.createServer((req,res) => {
     assert.equal(await page.locator('.recovery-metrics .metric-value').nth(1).innerText(),'3');
     assert.equal(await page.locator('.recovery-metrics .metric-value').nth(3).innerText(),'0.5');
     assert.match(await page.locator('.recovery-metrics').innerText(),/2 successful switches ÷ 4 watches/);
-    assert.match(await page.locator('.recovery-step.parity').innerText(),/1 completed jobs have no observed delivery/);
+    assert.match(await page.locator('.recovery-step.skipped').innerText(),/Skipped a known failure/);
     assert.match(await page.locator('.quality-list').innerText(),/4 automatic attempts/);
-    assert.match(await page.locator('.quality-list').innerText(),/Started by look-ahead/);
-    assert.match(await page.locator('.quality-list').innerText(),/does not establish when repair finished relative to the playhead/);
-    assert.equal(await page.locator('svg[aria-label="Daily PAR2 recovery outcomes and source switches"]').getByText('Oct 20',{exact:true}).count(),0);
+    assert.match(await page.locator('.quality-list').innerText(),/Buffering after startup/);
+    assert.doesNotMatch(await page.locator('#report-content').innerText(),/repair|par2|secret/i);
+    assert.equal(await page.locator('svg[aria-label="Daily rejected sources, skipped sources and switches"]').getByText('Oct 20',{exact:true}).count(),0);
     await page.screenshot({path:path.join(output,'recovery-desktop.png'),fullPage:true});
-    console.log('PASS distinct repair preparation, delivery, attempts, and watch denominator');
+    console.log('PASS source rejection, shared skips, switch attempts and denominators');
     await page.locator('#table-recovery-sessions [data-expand]').click();
-    assert.equal(await page.locator('.recovery-timeline li:visible').count(),4);
-    assert.match(await page.locator('.recovery-timeline').innerText(),/Not enough repair blocks/);
+    assert.equal(await page.locator('.recovery-timeline li:visible').count(),2);
+    assert.match(await page.locator('.recovery-timeline').innerText(),/Missing articles/);
     await page.locator('#search-recovery-titles').fill('quiet');
     assert.equal(await page.locator('#table-recovery-titles tbody tr').count(),1);
     assert.match(await page.locator('#table-recovery-titles').innerText(),/A quiet movie/);
@@ -73,8 +88,7 @@ const server = http.createServer((req,res) => {
     await page.locator('[data-sort="recovery-titles"][data-key="sourceSwitches"]').click();
     assert.match(await page.locator('#table-recovery-titles tbody tr').first().innerText(),/A quiet movie/);
     console.log('PASS expandable event timeline and search/filter/sort');
-    await page.locator('#range').selectOption('30');
-    await page.waitForResponse(r=>r.url().includes('/api/recovery?days=30'));
+    await Promise.all([page.waitForResponse(r=>r.url().includes('/api/recovery?days=30')), page.locator('#range').selectOption('30')]);
     await page.locator('.recovery-metrics').waitFor();
     assert.match(await page.locator('.recovery-scope a').getAttribute('href'),/days=30/);
     console.log('PASS selected reporting range and CSV export link');
@@ -91,7 +105,7 @@ const server = http.createServer((req,res) => {
     assert.equal(await page.locator('.recovery-metrics .metric-value').nth(3).innerText(),'—');
     assert.match(await page.locator('#table-recovery-sessions').innerText(),/No reported watches/);
     console.log('PASS empty history and zero denominator');
-    mode='unavailable';await load();await page.getByText('Recovery reporting is not available yet',{exact:true}).waitFor();
+    mode='unavailable';await load();await page.getByText('Reliability reporting is not available yet',{exact:true}).waitFor();
     assert.equal(await page.locator('.recovery-metrics').count(),0);
     console.log('PASS unavailable endpoint does not invent statistics');
     mode='hostile';await load();await page.locator('.recovery-metrics').waitFor();

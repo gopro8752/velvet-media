@@ -1,5 +1,7 @@
 package tv.velvet.data.sync
 
+import tv.velvet.core.VelvetCore
+
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -434,7 +436,7 @@ class SyncEngine(
             val local = profileDao.allProfiles().associateBy { it.id }
             for (row in state.profiles) {
                 val existing = local[row.id]
-                if (existing != null && row.updatedAt <= existing.updatedAt) continue
+                if (existing != null && !VelvetCore.acceptUpdate(row.updatedAt, existing.updatedAt)) continue
                 // Tombstones are stored, not deleted — a hidden profile keeps its id so
                 // a later un-delete (or LWW resolution) still resolves. liveProfiles()
                 // filters tombstones out for display.
@@ -446,7 +448,7 @@ class SyncEngine(
             for (row in state.progress) {
                 val key = ProgressKey(row.profileId, row.mediaId, row.type)
                 val existing = local[key]
-                if (existing != null && row.updatedAt <= existing.updatedAt) continue
+                if (existing != null && !VelvetCore.acceptUpdate(row.updatedAt, existing.updatedAt)) continue
                 if (row.deleted) {
                     if (existing != null) progressDao.remove(row.profileId, row.mediaId, row.type)
                 } else {
@@ -460,7 +462,7 @@ class SyncEngine(
             for (row in state.watched) {
                 val key = WatchedKey(row.profileId, row.mediaId, row.season, row.episode)
                 val existing = local[key]
-                if (existing != null && row.updatedAt <= existing.watchedAt) continue
+                if (existing != null && !VelvetCore.acceptUpdate(row.updatedAt, existing.watchedAt)) continue
                 if (row.deleted) {
                     if (existing != null) progressDao.unmarkWatched(row.profileId, row.mediaId, row.season, row.episode)
                 } else {
@@ -473,7 +475,7 @@ class SyncEngine(
             for (row in state.mylist) {
                 val key = MyListKey(row.profileId, row.mediaId, row.type)
                 val existing = local[key]
-                if (existing != null && row.updatedAt <= existing.addedAt) continue
+                if (existing != null && !VelvetCore.acceptUpdate(row.updatedAt, existing.addedAt)) continue
                 if (row.deleted) {
                     if (existing != null) myListDao.remove(row.profileId, row.mediaId, row.type)
                 } else {
@@ -540,7 +542,7 @@ class SyncEngine(
             .associateBy { it.mediaId to it.type }
         for (row in allProgress.filter { it.profileId == loser.id }) {
             val existing = keeperProgress[row.mediaId to row.type]
-            if (existing == null || row.updatedAt > existing.updatedAt) {
+            if (existing == null || VelvetCore.acceptUpdate(row.updatedAt, existing.updatedAt)) {
                 val moved = row.copy(profileId = keeper.id) // keeps its own updatedAt
                 progressDao.upsert(moved)
                 recordProgressUpsert(moved)

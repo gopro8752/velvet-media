@@ -1,3 +1,4 @@
+import VelvetCore
 import Combine
 import Foundation
 
@@ -71,8 +72,7 @@ final class TVHandoffReceiverService: ObservableObject {
     /// actual time progression near the sender's position before taking over.
     func report(id: String, positionMs: Int64, playing: Bool, seekPending: Bool) {
         guard let incoming, incoming.id == id, startedID == nil else { return }
-        guard playing, !seekPending,
-              (max(0, incoming.positionMs - 2_000)...(incoming.positionMs + 15_000)).contains(positionMs) else {
+        guard velvet_handoff_position(positionMs, incoming.positionMs, playing, seekPending) else {
             firstPosition = nil
             ready = false
             return

@@ -1,5 +1,7 @@
 package tv.velvet.data.telemetry
 
+import tv.velvet.core.VelvetCore
+
 enum class SourceSwitchReason { AUTOMATIC, MANUAL }
 
 /**
@@ -78,7 +80,7 @@ internal class RecoveryPlaybackMetrics(private var lastMs: Long) {
                 if (seekDispatched && positionMs >= target - 2_000) seekTargetMs = null
             }
         }
-        val nextRebuffering = state == "buffering" && eligible && hasPlayed && seekTargetMs == null
+        val nextRebuffering = VelvetCore.rebuffer(state == "buffering", eligible, hasPlayed, seekTargetMs != null)
         if (nextRebuffering && !rebuffering) {
             rebufferCount++
             currentRebufferMs = 0

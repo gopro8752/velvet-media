@@ -8,6 +8,28 @@ final class StreamFailoverWatchdogTests: XCTestCase {
         return result
     }
 
+    func testSilentAutomaticLoadSkipsOnceOnlyWhenAnotherSourceIsEligible() {
+        var timer = watchdog()
+        timer.reset(nowMs: 0, generation: 1, automaticWithFallback: true)
+        XCTAssertFalse(timer.check(1_999))
+        XCTAssertTrue(timer.check(2_000))
+        XCTAssertFalse(timer.check(2_500))
+        timer.reset(nowMs: 2_600, generation: 2)
+        XCTAssertFalse(timer.check(4_600, generation: 2))
+        XCTAssertTrue(timer.check(8_600, generation: 2))
+    }
+
+    func testMetadataAndBufferedBytesProtectSlowWorkingSource() {
+        for hasDuration in [true, false] {
+            var timer = watchdog()
+            timer.reset(nowMs: 0, generation: 1, automaticWithFallback: true)
+            XCTAssertFalse(timer.check(1_500, buffered: hasDuration ? 0 : 250, duration: hasDuration ? 95_000 : 0))
+            XCTAssertFalse(timer.check(4_000))
+            XCTAssertFalse(timer.check(7_499))
+            XCTAssertTrue(timer.check(7_500))
+        }
+    }
+
     func testSilentStartupTriggersOnceAtSixSeconds() {
         var timer = watchdog()
         XCTAssertFalse(timer.check(5_999))

@@ -1,5 +1,7 @@
 package tv.velvet.data.streams
 
+import tv.velvet.core.VelvetCore
+
 /** Capabilities of the connected screen, not the decoder in the streaming box. */
 data class DisplayHdrPolicy(
     val dolbyVision: Boolean = false,
@@ -13,21 +15,17 @@ data class DisplayHdrPolicy(
      * we inspect the actual profile, even a mixed DV/HDR label requires DV output.
      * HDR10+, on the other hand, is backward compatible with ordinary HDR10.
      */
-    fun supportsRelease(title: String): Boolean = when (releaseRange(title)) {
-        DynamicRange.DOLBY_VISION -> dolbyVision
-        DynamicRange.HDR10_PLUS, DynamicRange.HDR10 -> hdr10 || hdr10Plus
-        DynamicRange.HLG -> hlg
-        DynamicRange.SDR_OR_UNKNOWN -> true
+    fun supportsRelease(title: String): Boolean {
+        val range = releaseRange(title)
+        return VelvetCore.display(range == DynamicRange.DOLBY_VISION,
+            range == DynamicRange.HDR10_PLUS || range == DynamicRange.HDR10,
+            range == DynamicRange.HLG, dolbyVision, hdr10 || hdr10Plus, hlg)
     }
 
-    /** Actual container/codec metadata catches sources with missing release tags. */
-    fun supportsVideo(sampleMimeType: String?, codecs: String?, pq: Boolean, hybridLogGamma: Boolean): Boolean = when {
-        sampleMimeType.equals("video/dolby-vision", true) ||
-            codecs.orEmpty().split(',').any { DOLBY_CODEC.containsMatchIn(it.trim()) } -> dolbyVision
-        hybridLogGamma -> hlg
-        pq -> hdr10 || hdr10Plus
-        else -> true
-    }
+    fun supportsVideo(sampleMimeType: String?, codecs: String?, pq: Boolean, hybridLogGamma: Boolean): Boolean =
+        VelvetCore.display(sampleMimeType.equals("video/dolby-vision", true) ||
+            codecs.orEmpty().split(',').any { DOLBY_CODEC.containsMatchIn(it.trim()) },
+            pq, hybridLogGamma, dolbyVision, hdr10 || hdr10Plus, hlg)
 
     companion object {
         private val DOLBY_CODEC = Regex("^(?:dvhe|dvh1|dvav|dva1)(?:\\.|$)", RegexOption.IGNORE_CASE)

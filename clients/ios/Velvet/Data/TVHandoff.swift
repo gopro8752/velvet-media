@@ -1,3 +1,4 @@
+import VelvetCore
 import Foundation
 
 struct TVHandoffReceiver: Decodable, Identifiable, Equatable {
@@ -95,7 +96,7 @@ enum TVHandoffSource {
               backend.scheme?.lowercased() == scheme,
               source.host?.lowercased() == backend.host?.lowercased(), source.host != nil,
               effectivePort(source) == effectivePort(backend),
-              source.percentEncodedPath.range(of: #"^/stream/[0-9a-f]{16}$"#, options: .regularExpression) != nil else { return false }
+              velvet_handoff(source.percentEncodedPath, source.percentEncodedPath.utf8.count) else { return false }
         return true
     }
     private static func effectivePort(_ url: URLComponents) -> Int {

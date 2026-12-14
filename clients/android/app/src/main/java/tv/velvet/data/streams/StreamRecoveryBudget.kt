@@ -1,5 +1,7 @@
 package tv.velvet.data.streams
 
+import tv.velvet.core.VelvetCore
+
 /** Recovery is bounded per failure burst, not exhausted for an entire episode. */
 internal class StreamRecoveryBudget(private val maximumSwitches: Int = 4) {
     @Volatile var automaticAttempts = 0; private set
@@ -36,7 +38,7 @@ internal class StreamRecoveryBudget(private val maximumSwitches: Int = 4) {
     }
 
     @Synchronized fun tryAutomaticSwitch(): Boolean {
-        if (automaticAttempts >= maximumSwitches) return false
+        if (!VelvetCore.allowSwitch(true, automaticAttempts, maximumSwitches, true)) return false
         automaticAttempts++
         return true
     }
@@ -44,7 +46,11 @@ internal class StreamRecoveryBudget(private val maximumSwitches: Int = 4) {
     /** Unplayable startup candidates must not consume the mid-play recovery budget.
      * The caller excludes attempted URLs, so this can traverse the finite source list
      * without retrying a failed source or stopping before a working candidate. */
-    @Synchronized fun tryCandidateSwitch(): Boolean = !sourceEstablished || tryAutomaticSwitch()
+    @Synchronized fun tryCandidateSwitch(): Boolean {
+        if (!VelvetCore.allowSwitch(sourceEstablished, automaticAttempts, maximumSwitches, true)) return false
+        if (sourceEstablished) automaticAttempts++
+        return true
+    }
 
     /** True only when genuine sustained progress renews a spent failure budget. */
     @Synchronized fun observe(nowMs: Long, positionMs: Long, isPlaying: Boolean): Boolean {

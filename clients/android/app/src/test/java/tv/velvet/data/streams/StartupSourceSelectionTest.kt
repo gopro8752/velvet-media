@@ -198,4 +198,71 @@ class StartupSourceSelectionTest {
         val health = json.decodeFromString(StreamHealth.serializer(), """{"status":"warm","startup":{"status":"ready"}}""")
         assertEquals(SourceReadiness("ready"), health.startup)
     }
+
+    @Test fun earlyFailoverNeedsADifferentUntriedSelectableMatchingAlternative() {
+        val active = stream(1)
+        val excluded = listOf(active, stream(2, "unavailable"), stream(3), stream(4), stream(5))
+        fun hasBackup(sources: List<StreamOption>) = hasStartupAlternative(
+            sources, active.url, setOf(stream(3).url),
+            verdictRank = { if (it.url == stream(4).url) 2 else 1 },
+            selectable = { it.url != stream(5).url },
+        )
+        assertFalse(hasBackup(excluded))
+        assertTrue(hasBackup(excluded + stream(6)))
+    }
+
+    @Test fun verifiedAlternateAvoidsPollingButOnlyWhileFreshAndMatching() = runBlocking {
+        val source = stream(1, "ready", 1_000)
+        val snapshot = mapOf(source.url to source.sourceReadiness!!)
+        val repeated = source.withObservedReadiness(snapshot, 5_000)
+        assertEquals(1_000L, repeated.readinessObservedAtMs)
+        val direct = fallbackReadiness(listOf(repeated), 6_000, true, { 1 }) {
+            error("fresh verified replacement should not poll")
+        }
+        assertEquals(snapshot, direct)
+        var polls = 0
+        for ((now, rank) in listOf(6_001L to 1, 5_900L to 2, 0L to 1)) {
+            val result = fallbackReadiness(listOf(source), now, true, { rank }) { wait ->
+                assertTrue(wait in 1..450)
+                polls++
+                emptyMap()
+            }
+            assertTrue(result.isEmpty())
+        }
+        assertEquals(3, polls)
+    }
+
+    @Test fun missingOrSlowRefreshDoesNotReviveDeadStreamsOrPromoteStaleOnes() = runBlocking {
+        val dead = stream(1, "unavailable", 100)
+        val stale = stream(2, "ready", 100)
+        val result = fallbackReadiness(listOf(dead, stale), 7_000, true, { 1 }) {
+            delay(5_000)
+            error("refresh should have been cancelled")
+        }
+        assertEquals("unavailable", result[dead.url]?.status)
+        assertNull(result[stale.url])
+        assertEquals(stale, startupCandidates(listOf(dead, stale), result).single())
+    }
+
+    @Test fun unrelatedRecoveryStillConsultsServerAndFreshFailureOverridesOldSuccess() = runBlocking {
+        val warm = stream(1, "ready", 100)
+        val result = fallbackReadiness(listOf(warm), 1_500, false, { 1 }) { wait ->
+            assertEquals(2_000L, wait)
+            mapOf(warm.url to SourceReadiness("unavailable"))
+        }
+        assertEquals("unavailable", result[warm.url]?.status)
+        assertTrue(startupCandidates(listOf(warm), result).isEmpty())
+    }
+
+    @Test fun fastPathKeepsUnavailabilityForOtherCandidatesUntilSuperseded() = runBlocking {
+        val dead = stream(1, "unavailable", 10)
+        val ready = stream(2, "ready", 6_000)
+        val sources = listOf(dead, ready)
+        val result = fallbackReadiness(sources, 7_000, true, { 1 }) { error("unexpected poll") }
+        assertEquals(listOf(ready), startupCandidates(sources, result))
+        val renewed = fallbackReadiness(sources, 7_000, false, { 1 }) {
+            mapOf(dead.url to SourceReadiness("ready"))
+        }
+        assertEquals(dead, startupCandidates(sources, renewed).first())
+    }
 }

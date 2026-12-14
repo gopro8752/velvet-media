@@ -256,7 +256,7 @@ fn start_interactive_job(coordinator: Arc<WarmCoordinator>, job: DiscoveryJob) {
 
 /// Rank results with the same hierarchy the resolver endpoint serves.
 fn sort_results(results: &mut Vec<NzbResult>) {
-    results.sort_by(|a, b| crate::release::cmp_streams(&a.title, a.size, &b.title, b.size));
+    results.sort_by_cached_key(|r| crate::release::sort_key(&r.title, r.size));
 }
 
 /// Resolve a title and prepare an actually readable startup, including a lower
@@ -314,10 +314,15 @@ async fn warm_title(
     }
     sort_results(&mut results);
 
-    let mut candidates = Vec::new();
-    for r in results.iter().filter(|r| !st.is_condemned(&r.nzb_url)) {
-        candidates.push(WarmCandidate { sid: st.register(&r.nzb_url).await, title: r.title.clone(), size: r.size });
+    {
+        let blocked = st.owner_blocks();
+        results.retain(|r| !st.skip_source(&r.nzb_url, &blocked));
     }
+    let urls: Vec<_> = results.iter().map(|r| r.nzb_url.as_str()).collect();
+    let ids = st.register_many(&urls);
+    let candidates = results.into_iter().zip(ids)
+        .map(|(r, sid)| WarmCandidate { sid, title: r.title, size: r.size })
+        .collect();
     let Some(sid) = discover_startup(st.clone(), candidates, WarmPriority::Maintenance).await else { return false; };
     // A resume region is optional extra preparation, never a gate on startup.
     if req.fraction.is_some() {

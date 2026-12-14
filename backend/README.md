@@ -55,25 +55,17 @@ Playback reports begin when compatible clients send telemetry. Historic playback
 
 The Apple TV client reports its platform as `tvos`. Update the backend to the Apple TV release before relying on those reports; older backends reject that platform label. Playback itself does not depend on reporting being available.
 
-### Exact repair and recovery reporting
+### Playback reliability
 
-Mainline Velvet includes the verified read-ahead and exact-byte recovery engine first tested in Beta. Enable `[repair].enabled` and `[stream_buffer].enabled` in your private TOML configuration, reserve a writable private cache directory, and set the file, disk, download, concurrency, and time limits to fit your server. See the example configuration. The image includes PAR2 and FFmpeg/ffprobe. Native installations also need `par2`.
-
-The engine tries another configured provider for the exact article first, checks yEnc lengths and checksums, and uses available PAR2 recovery blocks when needed. Repaired files become readable only after full-file verification. Playback continues through the original stream URL. Updated clients send playback position so the server can inspect actual packet timestamps ahead of the playhead; an unrepairable release can still fail over to a prepared alternative. Repair depends on available parity, provider coverage, and finishing within the configured budgets; uninterrupted playback is not guaranteed.
+Confirmed failures are shared across viewers through a bounded memory index backed by SQLite. Temporary timeouts receive only a short cooldown. The backend can request the exact article from another provider, verify upcoming data and prepare an alternate source. Set `[stream_buffer].enabled` in your private configuration to opt into read-ahead. See [limits, retries and validation](../RECOVERY.md).
 
 Startup discovery checks multiple releases concurrently and retains verified opening and ending media windows for working alternatives. Concurrency scales with configured provider capacity, up to 50 source probes and 50 background article requests. Background work may use at most half of each provider's connections (one on a single-connection provider), leaving the rest available for active playback. Saved-progress maintenance has a separate two-source limit. Readiness verifies those cached windows, not the entire release; provider delays, archive parsing, and player decoding still affect startup time.
 
-Playback attribution uses an explicit watch ID on each actual media request: `X-Velvet-Playback-Session` or a `playbackSessionId` query on the registered backend stream/WAV URL. The Roku compatibility-session API accepts the same ID in its JSON body. Only actual decoder reads carry it internally; metadata, keyframe, and read-ahead probes cannot claim repaired-byte delivery to a viewer. Clients must keep this ID on their configured backend and preserve the original stream URL for handoff.
+Playback attribution uses an explicit watch ID on each actual media request: `X-Velvet-Playback-Session` or a `playbackSessionId` query on the registered backend stream/WAV URL. The Roku compatibility-session API accepts the same ID in its JSON body. Keep watch identifiers on the configured backend and preserve the original stream URL for handoff.
 
-The **Recovery** section at `/admin#recovery` reads this backend's local analytics by default. Updated stable and beta clients can report watch-level source switches and buffering, while older clients remain in the existing usage reports. Keep your existing provider accounts, profiles, watch history, and data volume when enabling recovery; a separate beta database is not needed.
-
-If upgrading a dashboard that previously proxied the beta report, remove both `VELVET_RECOVERY_REPORT_URL` and `VELVET_RECOVERY_REPORT_TOKEN` from its runtime environment so it reports the mainline backend's work. Existing beta history remains on the beta server; it is not silently merged into production's analytics.
+Open **Reliability** at `/admin#recovery` for rejected sources, repeat checks avoided, affected sessions, attempts, switches per watch and buffering. A switch counts when the replacement starts. The average includes watches with no switches and excludes attempts that never played. The dashboard reads its local analytics by default.
 
 A separate recovery server can still be selected with both `VELVET_RECOVERY_REPORT_URL` and `VELVET_RECOVERY_REPORT_TOKEN`. Use a bare HTTP(S) origin and that server's private admin key, not its client token. The browser uses its existing dashboard admin session and never receives the proxy credential. Leave these variables unset to report locally.
-
-The report distinguishes provider article rescues, completed and unsuccessful PAR2 jobs with reasons, prepared data without observed playback delivery, and repaired bytes delivered on an active stream. It also shows successful source switches per measured movie/episode watch, manual and automatic attempts, startup, post-start buffering, title breakdowns, session details, and a CSV of the latest 5,000 instrumented sessions. The per-watch average includes watches with zero switches and excludes attempts with no reported playing time; a source is counted as switched only when replacement playback starts.
-
-Collection begins with the updated components. No historic repair activity is reconstructed. A repair started by look-ahead is not proof that it completed before playback reached the missing data; server delivery is not proof that every frame was displayed. Post-start buffering is measured separately. Recovery events are retained for up to 90 days or 250,000 records, whichever limit is reached first; dropped-event warnings identify incomplete collection. The optional [beta guide](../BETA.md) describes how to keep an independent test instance.
 
 ## Optional integrations
 
@@ -115,7 +107,7 @@ Provider entitlements, concurrent-stream limits, channel availability, and perio
 
 ## Run from source
 
-Use a current stable Rust toolchain. The full test suite requires FFmpeg and `ffprobe`; playback compatibility uses the same tools. Chromaprint (`fpcalc`) supplies intro detection. On Debian/Ubuntu, install these with `sudo apt-get install ffmpeg libchromaprint-tools par2` before running the commands below.
+Use a current stable Rust toolchain. The full test suite requires FFmpeg and `ffprobe`; playback compatibility uses the same tools. Chromaprint (`fpcalc`) supplies intro detection. On Debian/Ubuntu, install these with `sudo apt-get install ffmpeg libchromaprint-tools` before running the commands below.
 
 ```sh
 cargo test --locked

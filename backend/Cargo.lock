@@ -1718,8 +1718,13 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "velvet-core",
  "webpki-roots 0.26.11",
 ]
+
+[[package]]
+name = "velvet-core"
+version = "0.1.0"
 
 [[package]]
 name = "version_check"

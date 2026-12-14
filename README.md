@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/assets/velvet-hero.svg" alt="Velvet — Your library. Your screens. Your server." width="100%"></p>
 
-> **Playback recovery is now in mainline Velvet.** The backend can validate articles, recover from another provider, and repair original bytes with PAR2. Updated clients report playback position to drive bounded look-ahead. See [setup, reporting, and limits](RECOVERY.md).
+> **[Velvet Core](backend/core/README.md)** shares playback decisions across the backend, Android TV, iPhone, iPad and Apple TV. The backend remembers confirmed failures so later viewers can skip broken sources. [See how retries and reporting work](RECOVERY.md).
 
 <p align="center">
   <a href="#get-started">Get started</a> ·
@@ -83,7 +83,7 @@ AI categories are optional. The backend can invoke the official Codex CLI after 
 - Choose a source, audio track, or subtitle; seek, move to the previous/next episode, and keep autoplay going.
 - Browse verified SpongeBob story bundles as one episode. Stream matching checks the bundled story titles, and autoplay advances past the entire bundle instead of replaying its second story as another full episode. Unknown groupings retain their original metadata.
 - Check candidate sources concurrently, prefer the best-quality prepared option, and retain prepared alternatives. Failed starts continue through untried sources instead of stopping after four attempts.
-- Recover original stream bytes using another provider or PAR2, look ahead from playback position, and prepare alternative playback paths. Recovery is bounded and cannot guarantee uninterrupted playback for every release. [Recovery setup →](RECOVERY.md)
+- Fetch missing articles from another configured provider, verify upcoming data and prepare alternate sources. [Playback reliability and limits](RECOVERY.md) explains when a switch can interrupt viewing.
 - Retry temporary connection failures without immediately abandoning a working stream, and block a troublesome release group for an individual show.
 - Use backend compatibility processing for formats a client cannot play directly, including mobile audio conversion when needed. Capable TV clients can retain the original audio path; actual passthrough depends on the device, player, and sound system.
 - Use intro skipping where detection data is available.
@@ -125,7 +125,7 @@ The private admin portal brings viewing activity and server capacity together:
 - Profile, device, and title breakdowns, active sessions, and CSV exports.
 - Provider connection limits, busy/free capacity, queues, traffic, and errors.
 - Startup, buffering, source switches, and other playback-quality measurements.
-- Article rescues, PAR2 outcomes, failure reasons, repair traffic, repaired bytes delivered, and average source switches per measured watch.
+- Distinct sources rejected, repeat attempts avoided, sessions affected, and manual and automatic switches per measured watch.
 - CPU, memory, and disk visibility, with retained analytics for the last 90 days.
 
 Reports start when compatible clients send measured playback events. Existing watch progress is not retroactively converted into viewing history. Provider headroom reflects this backend's configured limits and usage; it cannot see connections used by separate downloaders on the same account. Admin access has its own private key, separate from the client token. [Admin setup →](backend/README.md#admin-portal)
@@ -178,7 +178,7 @@ The example binds to loopback. Configure your own trusted network access or HTTP
 
 ### 2. Build a client and connect it
 
-Follow the platform guide in [the apps table](#the-apps). Set your backend URL and matching client token in the app. Metadata uses the TMDB key configured on your backend; you do not need to enter it again on Android, iOS, or Roku. Select or create a profile.
+Install [the Rust toolchain and platform targets](backend/core/README.md#build-requirements) before building Android or Apple clients. Follow the platform guide in [the apps table](#the-apps). Set your backend URL and matching client token in the app. Metadata uses the TMDB key configured on your backend; you do not need to enter it again on Android, iOS, or Roku. Select or create a profile.
 
 Use your own signing identity for device builds. For the complete Android TV experience, build Velvet and Velour as a pair and sign them with the same certificate so their protected local integration works. Do not redistribute a build containing personal credentials.
 
@@ -206,6 +206,7 @@ Back up your private configuration and persistent data volume separately from th
 
 ```text
 backend/            Rust service, admin UI, Docker and configuration examples
+backend/core/       Shared playback policy and native bridges
 clients/android/    Android TV application
 clients/ios/        iPhone and iPad application
 clients/tvos/       Apple TV application (preview; shares the iOS data/player core)

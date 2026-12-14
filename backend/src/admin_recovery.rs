@@ -1,5 +1,5 @@
 //! Recovery reporting is deliberately separate from provider capacity accounting.
-//! Client counters describe observed playback; server events describe exact work.
+//! Client counters describe playback. Source events describe server decisions.
 use rusqlite::{params, types::ValueRef, Connection, OptionalExtension, ToSql, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -67,7 +67,10 @@ impl Proxy {
             .header("X-Velvet-Recovery-Proxy", "1")
             .send()
             .await?;
-        anyhow::ensure!(response.status().is_success(), "recovery report unavailable");
+        anyhow::ensure!(
+            response.status().is_success(),
+            "recovery report unavailable"
+        );
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await? {
             anyhow::ensure!(
@@ -378,32 +381,46 @@ pub fn report(c: &Connection, days: u32, now: i64) -> anyhow::Result<Value> {
     let startup_sql=format!("{WATCH_CTE} SELECT startup_ms*1.0 AS value FROM w WHERE p>0 AND first_seen>=?1 AND startup_ms IS NOT NULL");
     summary["startupP50Ms"] = percentile(c, &startup_sql, &args, 0.5)?;
     summary["startupP95Ms"] = percentile(c, &startup_sql, &args, 0.95)?;
-    let event_stats=one(c,"SELECT
-      count(DISTINCT CASE WHEN kind IN ('repair_job_started','repair_job') THEN job_id END) AS par2Jobs,
-      coalesce(sum(kind='repair_job' AND json_extract(payload,'$.outcome')='success'),0) AS par2Succeeded,
-      coalesce(sum(kind='repair_job' AND json_extract(payload,'$.outcome') IN ('failed','deadline','quota')),0) AS par2Failed,
-      coalesce(sum(kind='repair_job' AND json_extract(payload,'$.outcome')='cancelled'),0) AS par2Cancelled,
-      coalesce(sum(kind='repair_job' AND json_extract(payload,'$.outcome')='deadline'),0) AS deadlineMisses,
-      coalesce(sum(kind='provider_rescue'),0) AS providerRescuedArticles,
-      coalesce(sum(CASE WHEN kind='provider_rescue' THEN coalesce(json_extract(payload,'$.recoveredBytes'),json_extract(payload,'$.bytesServed'),0) ELSE 0 END),0) AS providerRescuedBytes,
-      coalesce(sum(CASE WHEN kind='repair_job' AND json_extract(payload,'$.outcome')='success' THEN json_extract(payload,'$.recoveredBytes') ELSE 0 END),0) AS par2RecoveredBytes,
-      coalesce(sum(CASE WHEN kind='repair_job' THEN json_extract(payload,'$.chargedDownloadBytes') ELSE 0 END),0) AS repairDownloadBytes,
-      coalesce(sum(kind='repair_job' AND json_extract(payload,'$.outcome')='success' AND json_extract(payload,'$.trigger')='ahead'),0) AS aheadCompletedJobs,
-      coalesce(sum(kind='repair_job' AND json_extract(payload,'$.outcome')='success' AND json_extract(payload,'$.trigger')='foreground'),0) AS foregroundCompletedJobs,
+    // Source history starts independently of the playback ledger. An upgrade
+    // must not invent zeros for days before this feature was recording.
+    let source_start: Option<i64> = c
+        .query_row(
+            "SELECT value FROM recovery_metrics_meta WHERE key='sources_collected_at'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let event_stats = one(c, "SELECT
+      count(DISTINCT CASE WHEN kind='source_rejected' THEN stream_id END) AS sourcesRejected,
+      count(DISTINCT CASE WHEN kind='source_skipped' THEN stream_id END) AS sourcesSkipped,
+      count(DISTINCT CASE WHEN kind='source_skipped' THEN playback_session_id END) AS sessionsWithSkips,
+      count(DISTINCT CASE WHEN kind='stream_read_failed' THEN playback_session_id END) AS sessionsWithFailedReads,
       coalesce(sum(kind='stream_read_failed'),0) AS failedViewerReads
-      FROM recovery_events WHERE occurred_at>=?1 AND occurred_at<=?2",&args)?;
+      FROM recovery_events WHERE occurred_at BETWEEN ?1 AND ?2
+      AND kind IN ('source_rejected','source_skipped','stream_read_failed')", &args)?;
     for (k, v) in event_stats.as_object().unwrap() {
         summary[k] = v.clone();
     }
-    summary["par2Pending"]=one(c,"SELECT count(DISTINCT e.job_id) AS n FROM recovery_events e WHERE e.kind='repair_job_started' AND e.occurred_at>=?1 AND e.occurred_at<=?2 AND NOT EXISTS(SELECT 1 FROM recovery_events t WHERE t.job_id=e.job_id AND t.kind='repair_job')",&args)?["n"].clone();
-    summary["preparedOnlyJobs"]=one(c,"SELECT count(*) AS n FROM recovery_events e WHERE e.kind='repair_job' AND json_extract(e.payload,'$.outcome')='success' AND e.occurred_at>=?1 AND e.occurred_at<=?2 AND NOT EXISTS(SELECT 1 FROM recovery_events r WHERE r.job_id=e.job_id AND r.kind='repaired_read')",&args)?["n"].clone();
-    summary["playbacksUsingRepairedBytes"]=one(c,&format!("{WATCH_CTE} SELECT count(DISTINCT w.id) AS n FROM w JOIN recovery_events e ON e.playback_session_id=w.id WHERE w.p>0 AND e.kind='repaired_read' AND e.occurred_at>=?1 AND e.occurred_at<=?2"),&args)?["n"].clone();
-    summary["playbacksUsingProviderRescue"]=one(c,&format!("{WATCH_CTE} SELECT count(DISTINCT w.id) AS n FROM w JOIN recovery_events e ON e.playback_session_id=w.id WHERE w.p>0 AND e.kind='provider_rescue_read' AND e.occurred_at>=?1 AND e.occurred_at<=?2"),&args)?["n"].clone();
-    let duration_sql="SELECT json_extract(payload,'$.durationMs')*1.0 AS value FROM recovery_events WHERE kind='repair_job' AND json_extract(payload,'$.outcome')='success' AND occurred_at>=?1 AND occurred_at<=?2 AND json_extract(payload,'$.durationMs') IS NOT NULL";
-    summary["repairP50Ms"] = percentile(c, duration_sql, &args, 0.5)?;
-    summary["repairP95Ms"] = percentile(c, duration_sql, &args, 0.95)?;
-    let reasons=rows(c,"SELECT coalesce(json_extract(payload,'$.reason'),'unknown') AS reason,count(*) AS count FROM recovery_events WHERE kind='repair_job' AND json_extract(payload,'$.outcome') IN ('failed','deadline','quota') AND occurred_at>=?1 AND occurred_at<=?2 GROUP BY reason ORDER BY count DESC",&args)?;
-    let daily_events=rows(c,"SELECT occurred_at/86400000 AS day,sum(kind='provider_rescue') AS providerRescuedArticles,sum(kind='repair_job' AND json_extract(payload,'$.outcome')='success') AS par2Succeeded,sum(kind='repair_job' AND json_extract(payload,'$.outcome') IN ('failed','deadline','quota')) AS par2Failed FROM recovery_events WHERE occurred_at>=?1 AND occurred_at<=?2 GROUP BY day",&args)?;
+    if !source_start.is_some_and(|t| t <= now) {
+        for key in ["sourcesRejected", "sourcesSkipped", "sessionsWithSkips"] {
+            summary[key] = Value::Null;
+        }
+    }
+    // Keep one reason per source in the selected interval, even if its verdict
+    // expires and it fails again. Allowlist values before returning any text.
+    let reasons = rows(c, "WITH ranked AS (
+      SELECT row_number() OVER (PARTITION BY stream_id ORDER BY occurred_at DESC, event_id) AS n,
+      CASE json_extract(payload,'$.reason')
+        WHEN 'article_missing' THEN 'article_missing'
+        WHEN 'article_corrupt' THEN 'article_corrupt'
+        ELSE 'other' END AS reason
+      FROM recovery_events WHERE kind='source_rejected' AND occurred_at BETWEEN ?1 AND ?2)
+      SELECT reason,count(*) AS count FROM ranked WHERE n=1 GROUP BY reason ORDER BY count DESC,reason", &args)?;
+    let daily_events = rows(c, "SELECT occurred_at/86400000 AS day,
+       count(DISTINCT CASE WHEN kind='source_rejected' THEN stream_id END) AS sourcesRejected,
+       count(DISTINCT CASE WHEN kind='source_skipped' THEN stream_id END) AS sourcesSkipped
+       FROM recovery_events WHERE occurred_at BETWEEN ?1 AND ?2 AND kind IN ('source_rejected','source_skipped')
+       GROUP BY day", &args)?;
     let daily_usage=rows(c,"SELECT u.bucket/86400000 AS day,count(DISTINCT CASE WHEN u.played_ms>0 THEN u.session_id END) AS watches,sum(u.switches) AS sourceSwitches
       FROM admin_usage u JOIN admin_recovery_playback r ON r.session_id=u.session_id AND r.channel IN ('stable','beta') AND r.telemetry_version=2
       JOIN admin_sessions s ON s.id=u.session_id AND s.kind IN ('movie','tv') WHERE u.bucket>=?1 AND u.bucket<=?2 GROUP BY day",&args)?;
@@ -413,9 +430,16 @@ pub fn report(c: &Connection, days: u32, now: i64) -> anyhow::Result<Value> {
         let e = daily_events.iter().find(|v| integer(v, "day") == day);
         let u = daily_usage.iter().find(|v| integer(v, "day") == day);
         let value = |row: Option<&Value>, key: &str| row.map(|v| integer(v, key)).unwrap_or(0);
-        daily.push(json!({"date":chrono::DateTime::from_timestamp_millis(day*DAY).unwrap().format("%Y-%m-%d").to_string(),"observed":collected.is_some_and(|t|t<(day+1)*DAY),"providerRescuedArticles":value(e,"providerRescuedArticles"),"par2Succeeded":value(e,"par2Succeeded"),"par2Failed":value(e,"par2Failed"),"sourceSwitches":value(u,"sourceSwitches"),"watches":value(u,"watches")}));
+        let observed = source_start.is_some_and(|t| t < (day + 1) * DAY);
+        daily.push(json!({
+            "date": chrono::DateTime::from_timestamp_millis(day*DAY).unwrap().format("%Y-%m-%d").to_string(),
+            "observed": collected.is_some_and(|t| t < (day + 1) * DAY),
+            "sourcesRejected": observed.then(|| value(e, "sourcesRejected")),
+            "sourcesSkipped": observed.then(|| value(e, "sourcesSkipped")),
+            "sourceSwitches": value(u, "sourceSwitches"), "watches": value(u, "watches")
+        }));
     }
-    let mut titles=rows(c,&format!("{WATCH_CTE} SELECT media_id AS id,title,kind,season,episode,count(*) AS watches,sum(p) AS playedMs,sum(sw) AS sourceSwitches,sum(a) AS automaticSwitches,sum(m) AS manualSwitches,sum(attempts) AS sourceSwitchAttempts,sum(rb) AS rebufferedMs,sum(b) AS bufferedMs FROM w WHERE p>0 GROUP BY media_id,title,kind,season,episode ORDER BY playedMs DESC LIMIT 50"),&args)?;
+    let mut titles=rows(c,&format!("{WATCH_CTE} SELECT media_id AS id,title,kind,season,episode,count(*) AS watches,sum(p) AS playedMs,sum(sw) AS sourceSwitches,sum(a) AS automaticSwitches,sum(m) AS manualSwitches,sum(attempts) AS sourceSwitchAttempts,sum(rc) AS rebufferCount,sum(rb) AS rebufferedMs,sum(b) AS bufferedMs FROM w WHERE p>0 GROUP BY media_id,title,kind,season,episode ORDER BY playedMs DESC LIMIT 50"),&args)?;
     for title in &mut titles {
         title["avgSwitchesPerWatch"] =
             fraction(number(title, "sourceSwitches"), number(title, "watches"));
@@ -423,32 +447,35 @@ pub fn report(c: &Connection, days: u32, now: i64) -> anyhow::Result<Value> {
             number(title, "rebufferedMs") * 100.,
             number(title, "playedMs") + number(title, "rebufferedMs"),
         );
-        let id = title["id"].as_str().unwrap_or("");
-        let kind = title["kind"].as_str().unwrap_or("");
-        let season = title["season"].as_i64();
-        let episode = title["episode"].as_i64();
-        let scope=format!("{WATCH_CTE}, selected AS(SELECT id FROM w WHERE p>0 AND media_id=?3 AND kind=?4 AND season IS ?5 AND episode IS ?6)");
-        let a: [&dyn ToSql; 6] = [&start, &now, &id, &kind, &season, &episode];
-        let stats = association_stats(c, &scope, &a)?;
-        for (k, v) in stats.as_object().unwrap() {
-            title[k] = v.clone();
-        }
     }
     let mut sessions = watch_rows(c, start, now, 200)?;
+    // Query only the timeline categories still presented. Legacy events stay
+    // on disk and cannot crowd current failures out of the 80-row limit.
     for session in &mut sessions {
         let id = session["id"].as_str().unwrap_or("").to_owned();
-        let scope = "WITH selected AS(SELECT ?3 AS id)";
         let a: [&dyn ToSql; 3] = [&start, &now, &id];
-        let stats = association_stats(c, scope, &a)?;
-        for (k, v) in stats.as_object().unwrap() {
-            session[k] = v.clone();
-        }
-        session["usedRepairedBytes"] = json!(integer(&stats, "playbacksUsingRepairedBytes") > 0);
-        let events=rows(c,"SELECT event_id AS id,occurred_at AS timestamp,kind AS type,json_extract(payload,'$.outcome') AS outcome,json_extract(payload,'$.reason') AS reason,coalesce(json_extract(payload,'$.recoveredBytes'),json_extract(payload,'$.bytesServed')) AS bytes,json_extract(payload,'$.durationMs') AS durationMs
-          FROM recovery_events WHERE occurred_at>=?1 AND occurred_at<=?2 AND (playback_session_id=?3 OR (kind='repair_job' AND job_id IN (SELECT job_id FROM recovery_events WHERE playback_session_id=?3 AND job_id IS NOT NULL))) ORDER BY occurred_at DESC LIMIT 80",&a)?;
-        session["events"] = json!(events.into_iter().map(normalize_event).collect::<Vec<_>>());
+        let events = rows(
+            c,
+            "SELECT occurred_at AS timestamp,kind AS type,
+          CASE json_extract(payload,'$.reason')
+            WHEN 'known_bad' THEN 'known_bad'
+            WHEN 'article_missing' THEN 'article_missing'
+            WHEN 'missing_articles' THEN 'article_missing'
+            WHEN 'article missing on all providers' THEN 'article_missing'
+            WHEN 'article_corrupt' THEN 'article_corrupt'
+            WHEN 'article could not be decoded' THEN 'article_corrupt'
+            WHEN 'unsupported_archive' THEN 'unsupported_archive'
+            WHEN 'upstream_unavailable' THEN 'upstream_unavailable'
+            WHEN 'article temporarily unavailable' THEN 'upstream_unavailable'
+            ELSE 'other' END AS reason
+          FROM recovery_events WHERE occurred_at BETWEEN ?1 AND ?2 AND playback_session_id=?3
+            AND kind IN ('stream_read_failed','source_skipped') ORDER BY occurred_at DESC LIMIT 80",
+            &a,
+        )?;
+        session["events"] = json!(events);
     }
-    let meta=one(c,"SELECT min(occurred_at) AS firstEventAt,max(occurred_at) AS lastEventAt,count(*) AS retainedEvents FROM recovery_events",&[])?;
+    let meta = one(c, "SELECT min(occurred_at) AS firstEventAt,max(occurred_at) AS lastEventAt,count(*) AS retainedEvents
+      FROM recovery_events WHERE kind IN ('stream_session','stream_read_failed','source_rejected','source_skipped')", &[])?;
     let dropped: i64 = c.query_row(
         "SELECT coalesce((SELECT value FROM recovery_metrics_meta WHERE key='dropped_events'),0)",
         [],
@@ -456,34 +483,10 @@ pub fn report(c: &Connection, days: u32, now: i64) -> anyhow::Result<Value> {
     )?;
     Ok(
         json!({"available":true,"scope":"server","generatedAt":now,"periodStart":start,"periodEnd":now,
-      "collectionStartedAt":collected,"firstEventAt":meta["firstEventAt"],"lastEventAt":meta["lastEventAt"],"summary":summary,
+      "collectionStartedAt":collected,"sourceCollectionStartedAt":source_start,"firstEventAt":meta["firstEventAt"],"lastEventAt":meta["lastEventAt"],"summary":summary,
       "reasons":reasons,"daily":daily,"titles":titles,"sessions":sessions,"coverage":{"droppedEvents":dropped,"retainedEvents":meta["retainedEvents"],"retentionDays":90,"eventLimit":250000,"sessionLimit":200,"titleLimit":50,
-      "message":"Watches are instrumented movie/episode sessions with measured playing time in this period. Successful source starts and attempts are separate. Delivery of repaired bytes is observed at the server; it is not proof that every frame was displayed. Repairs include speculative work. Events are retained for up to 90 days or 250,000 records."}}),
+      "message":"Watches are instrumented movie/episode sessions with measured playing time in this period. Successful source starts and attempts are separate. Source totals count distinct releases across all viewers. A skip means a known failure was encountered again, including during discovery. Events are retained for up to 90 days or 250,000 records."}}),
     )
-}
-fn association_stats(c: &Connection, scope: &str, args: &[&dyn ToSql]) -> anyhow::Result<Value> {
-    one(c,&format!("{scope}, links AS(SELECT DISTINCT job_id FROM recovery_events WHERE playback_session_id IN(SELECT id FROM selected) AND job_id IS NOT NULL),
-      jobs AS(SELECT e.* FROM recovery_events e JOIN links ON links.job_id=e.job_id WHERE e.kind='repair_job' AND e.occurred_at>=?1 AND e.occurred_at<=?2)
-      SELECT (SELECT count(DISTINCT playback_session_id) FROM recovery_events WHERE playback_session_id IN(SELECT id FROM selected) AND kind='repaired_read' AND occurred_at>=?1 AND occurred_at<=?2) AS playbacksUsingRepairedBytes,
-      (SELECT count(*) FROM recovery_events WHERE playback_session_id IN(SELECT id FROM selected) AND kind='provider_rescue_read' AND occurred_at>=?1 AND occurred_at<=?2) AS providerRescuedArticles,
-      (SELECT count(*) FROM jobs WHERE json_extract(payload,'$.outcome')='success') AS par2Succeeded,
-      (SELECT count(*) FROM jobs WHERE json_extract(payload,'$.outcome') IN ('failed','deadline','quota')) AS par2Failed"),args)
-}
-fn normalize_event(mut event: Value) -> Value {
-    let typ = match event["type"].as_str().unwrap_or("") {
-        "repair_job" => match event["outcome"].as_str() {
-            Some("success") => "par2_succeeded",
-            Some("cancelled") => "par2_cancelled",
-            Some("deadline") => "deadline_missed",
-            _ => "par2_failed",
-        },
-        "repaired_read" => "repaired_bytes_served",
-        "provider_rescue_read" => "provider_rescue",
-        other => other,
-    }
-    .to_string();
-    event["type"] = json!(typ);
-    event
 }
 fn watch_rows(c: &Connection, start: i64, now: i64, limit: usize) -> anyhow::Result<Vec<Value>> {
     rows(c,&format!("{WATCH_CTE} SELECT id,build_channel AS buildChannel,title,kind,media_id AS mediaId,season,episode,profile_name AS profileName,device_name AS deviceName,first_seen AS startedAt,last_seen AS lastSeen,state,p AS playedMs,b AS bufferedMs,rb AS rebufferedMs,rc AS rebufferCount,startup_ms AS startupMs,sw AS sourceSwitches,a AS automaticSwitches,m AS manualSwitches,attempts AS sourceSwitchAttempts,aa AS automaticSwitchAttempts,ma AS manualSwitchAttempts FROM w ORDER BY last_seen DESC LIMIT {}",limit.min(5000)),&[&start,&now])

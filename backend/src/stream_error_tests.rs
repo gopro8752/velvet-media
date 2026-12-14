@@ -35,16 +35,21 @@ async fn provider(data:Vec<u8>, missing:bool)->(crate::config::Provider,tokio::t
 }
 
 async fn provider_with_total(data:Vec<u8>, missing:bool, total:Option<usize>)->(crate::config::Provider,tokio::task::JoinHandle<()>) {
+    counted_provider(data, missing, total, Arc::new(AtomicUsize::new(0))).await
+}
+
+async fn counted_provider(data:Vec<u8>, missing:bool, total:Option<usize>, bodies:Arc<AtomicUsize>)->(crate::config::Provider,tokio::task::JoinHandle<()>) {
     let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port=listener.local_addr().unwrap().port();
     let task=tokio::spawn(async move {
         loop {
-            let Ok((socket,_))=listener.accept().await else{return;}; let data=data.clone();
+            let Ok((socket,_))=listener.accept().await else{return;}; let data=data.clone(); let bodies=bodies.clone();
             tokio::spawn(async move {
                 let mut socket=BufReader::new(socket);
                 socket.get_mut().write_all(b"200 fixture\r\n").await.unwrap();
                 loop {
                     let mut line=String::new(); if socket.read_line(&mut line).await.unwrap_or(0)==0 {break;}
+                    if line.starts_with("BODY") { bodies.fetch_add(1, Ordering::Relaxed); }
                     let absent = missing || (total.is_some() && line.contains("fixture-1"));
                     let response=if line.starts_with("AUTHINFO") {b"281 accepted\r\n".to_vec()}
                     else if line.starts_with("GROUP") {b"211 fixture\r\n".to_vec()}
@@ -143,32 +148,23 @@ fn unreadable_or_truncated_archive_headers_are_never_classified_as_permanent() {
     assert_eq!(archive_failure(&RarError::NoVolumes,&SzError::NoFile,false),StreamError::UpstreamUnavailable);
 }
 
-fn repairing_state(pool: Arc<Pool>) -> (StreamState, std::path::PathBuf) {
-    let path = std::env::temp_dir().join(format!("velvet-startup-test-{}-{}", std::process::id(),
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-    let db = crate::db::open(":memory:").unwrap();
-    crate::sync::migrate(&db.lock().unwrap()).unwrap();
-    let st = StreamState::with_recovery(pool, reqwest::Client::new(), db, crate::repair::RepairConfig {
-        enabled: true, cache_dir: path.to_string_lossy().into_owned(), min_free_bytes: 0,
-        ..Default::default()
-    }, BufferConfig::default(), String::new());
-    (st, path)
+fn buffered_state(pool: Arc<Pool>) -> StreamState {
+    let mut st = state(pool);
+    st.buffer_config.enabled = true;
+    st
 }
 
 #[tokio::test]
-async fn unavailable_startup_is_short_lived_and_does_not_wait_for_parity() {
-    // No providers can answer; unlike a unanimous430 this must remain a
-    // temporary unavailable verdict, even though no parity is available.
+async fn unavailable_startup_is_short_lived_and_retryable() {
+    // No providers can answer; unlike a unanimous 430 this is temporary.
     let (url, count, server) = indexer(nzb(&["fixture.mp4"]), false).await;
-    let (st, path) = repairing_state(Pool::new_verified(&[], true));
+    let mut st = buffered_state(Pool::new_verified(&[], true));
     let sid = st.register(&url).await;
     assert!(tokio::time::timeout(std::time::Duration::from_secs(1), warm_startup(st.clone(), sid.clone())).await.unwrap().is_err());
     let readiness = st.source_readiness(&sid);
     assert_eq!(readiness.status, "unavailable");
     assert!(readiness.retry_after_seconds.is_some_and(|seconds| seconds <= 30));
-    let repair = st.repair.status(&sid).await.unwrap();
-    assert_eq!(repair.phase, "buffering", "discovery must not launch PAR2 jobs");
-    assert_eq!(repair.charged_download_bytes, 0);
+    assert!(st.lookup(&sid).unwrap().loaded.lock().unwrap().is_none());
     for _ in 0..3 {
         let response = serve(State(st.clone()), Path(sid.clone()), HeaderMap::new()).await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -176,32 +172,47 @@ async fn unavailable_startup_is_short_lived_and_does_not_wait_for_parity() {
     }
     assert_eq!(count.load(Ordering::Relaxed), 1);
     assert!(!st.is_condemned(&url));
-    // Client stopping playback cancels jobs but must not erase source evidence.
-    st.repair.cancel(&sid).await;
     assert!(warm_startup(st.clone(), sid.clone()).await.is_err());
     assert_eq!(count.load(Ordering::Relaxed), 1);
     *st.lookup(&sid).unwrap().preparation_failure.lock().unwrap() = Some((std::time::Instant::now()-std::time::Duration::from_secs(31), StreamError::UpstreamUnavailable));
+    // Simulate expiry of the in-memory shared backoff as well.
+    st.history = Arc::new(crate::source_history::SourceHistory::load(&st.db));
     assert_eq!(st.source_readiness(&sid).status, "unverified");
     assert!(warm_startup(st.clone(), sid.clone()).await.is_err());
     assert_eq!(count.load(Ordering::Relaxed), 2, "expired provider failures are retried");
-    st.repair.cancel(&sid).await; drop(st); server.abort(); let _ = std::fs::remove_dir_all(path);
+    drop(st); server.abort();
 }
 
 #[tokio::test]
-async fn failed_foreground_repair_is_remembered_without_permanent_condemnation() {
+async fn confirmed_missing_first_article_rejects_repeated_requests() {
     let (p, pserver) = provider(vec![0;100], true).await;
     let (url, count, server) = indexer(nzb(&["fixture.mp4"]), false).await;
-    let (st, path) = repairing_state(Pool::new_verified(&[p], true));
+    let st = buffered_state(Pool::new_verified(&[p], true));
     let sid = st.register(&url).await;
     let response = serve(State(st.clone()), Path(sid.clone()), HeaderMap::new()).await;
     assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-    assert_eq!(st.repair.status(&sid).await.unwrap().detail.as_deref(), Some("no usable PAR2 recovery metadata in this release"));
-    st.repair.cancel(&sid).await;
     assert_eq!(serve(State(st.clone()),Path(sid.clone()),HeaderMap::new()).await.status(),StatusCode::BAD_GATEWAY);
     assert_eq!(count.load(Ordering::Relaxed), 1);
     assert_eq!(st.health(&sid).unwrap().status, "unavailable");
-    assert!(!st.is_condemned(&url));
-    drop(st); server.abort(); pserver.abort(); let _ = std::fs::remove_dir_all(path);
+    assert!(st.is_condemned(&url));
+    drop(st); server.abort(); pserver.abort();
+}
+
+#[tokio::test]
+async fn overlapping_startup_windows_reuse_one_checked_first_article() {
+    let bodies = Arc::new(AtomicUsize::new(0));
+    let (p, pserver) = counted_provider((0..100).collect(), false, None, bodies.clone()).await;
+    let (url, loads, server) = indexer(nzb(&["fixture.mp4"]), false).await;
+    let st = buffered_state(Pool::new_verified(&[p], true));
+    let sid = st.register(&url).await;
+    let attempts = (0..12).map(|_| warm_startup(st.clone(), sid.clone()));
+    futures::future::try_join_all(attempts).await.unwrap();
+    *st.lookup(&sid).unwrap().startup.lock().unwrap() = None;
+    warm_startup(st.clone(), sid).await.unwrap();
+    assert_eq!(loads.load(Ordering::Relaxed), 1);
+    assert_eq!(bodies.load(Ordering::Relaxed), 1);
+    server.abort();
+    pserver.abort();
 }
 
 #[tokio::test]
@@ -209,7 +220,7 @@ async fn startup_readiness_and_full_warm_expire_when_actual_bytes_are_evicted() 
     let original = (0..100).collect::<Vec<u8>>();
     let (p, pserver) = provider(original, false).await;
     let (url, _, server) = indexer(nzb(&["fixture.mp4"]), false).await;
-    let (mut st, path) = repairing_state(Pool::new_verified(&[p], true));
+    let mut st = buffered_state(Pool::new_verified(&[p], true));
     st.cache = SegCache::new(128);
     let sid = st.register(&url).await;
     warm_startup(st.clone(), sid.clone()).await.unwrap();
@@ -220,33 +231,37 @@ async fn startup_readiness_and_full_warm_expire_when_actual_bytes_are_evicted() 
     assert_eq!(st.source_readiness(&sid).status, "unverified");
     warm_head(st.clone(), sid.clone(), None).await.unwrap();
     assert_eq!(st.source_readiness(&sid).status, "ready", "an old warm timestamp cannot suppress fetching evicted bytes");
+    // Re-populating an evicted ID with unchecked bytes does not renew proof.
+    st.cache.refresh("eviction", vec![0;128], 0);
+    st.cache.put("fixture-0", vec![0;100], 0);
+    assert_eq!(st.source_readiness(&sid).status, "unverified");
+    warm_startup(st.clone(), sid.clone()).await.unwrap();
+    assert_eq!(st.cache.verified_end("fixture-0", 0), Some(100));
     // A resident ID with a wrong range cannot qualify as startup-ready.
     st.cache.refresh("fixture-0", vec![0;100], 100);
     assert_eq!(st.source_readiness(&sid).status, "unverified");
     warm_startup(st.clone(), sid.clone()).await.unwrap();
     assert_eq!(st.source_readiness(&sid).status, "ready");
-    st.repair.cancel(&sid).await; drop(st); server.abort(); pserver.abort(); let _ = std::fs::remove_dir_all(path);
+    drop(st); server.abort(); pserver.abort();
 }
 
 #[tokio::test]
-async fn background_missing_window_does_not_interrupt_loaded_foreground_ranges() {
+async fn confirmed_gap_during_warmup_rejects_the_next_range() {
     let original = (0..100).collect::<Vec<u8>>();
     let (p, pserver) = provider_with_total(original.clone(), false, Some(200)).await;
     let document = nzb(&["fixture.mp4"]).replace("</segments>", "<segment bytes=\"100\" number=\"2\">fixture-1</segment></segments>");
     let (url, _, server) = indexer(document, false).await;
-    let (st, path) = repairing_state(Pool::new_verified(&[p], true));
+    let st = buffered_state(Pool::new_verified(&[p], true));
     let sid = st.register(&url).await;
     let entry = st.lookup(&sid).unwrap();
     ensure_loaded(st.clone(), entry).await.unwrap();
     assert!(warm_startup(st.clone(), sid.clone()).await.is_err());
     assert_eq!(st.source_readiness(&sid).status, "unavailable");
-    assert_ne!(st.health(&sid).unwrap().status, "unavailable", "startup selection must not overwrite a loaded player's health");
-    let mut headers = HeaderMap::new();
-    headers.insert(header::RANGE, "bytes=0-99".parse().unwrap());
-    let response = serve(State(st.clone()),Path(sid.clone()),headers).await;
-    assert_eq!(response.status(),StatusCode::PARTIAL_CONTENT);
-    assert_eq!(axum::body::to_bytes(response.into_body(),4096).await.unwrap().as_ref(),original);
-    st.repair.cancel(&sid).await; drop(st); server.abort(); pserver.abort(); let _ = std::fs::remove_dir_all(path);
+    assert_eq!(st.health(&sid).unwrap().status, "incomplete");
+    assert!(st.is_condemned(&url));
+    let response = serve(State(st.clone()), Path(sid), HeaderMap::new()).await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    drop(st); server.abort(); pserver.abort();
 }
 
 #[tokio::test]
@@ -270,7 +285,7 @@ async fn bulk_readiness_is_authenticated_bounded_and_never_probes_sources() {
     assert_eq!(value["streams"][&sid]["status"],"unavailable");
     assert_eq!(value["streams"]["0000000000000000"]["status"],"unverified");
     assert!(!value.to_string().contains("private-source"));
-    assert!(st.lookup(&sid).unwrap().manifest.lock().unwrap().is_none(), "cache query must not fetch NZB or articles");
+    assert!(st.lookup(&sid).unwrap().loaded.lock().unwrap().is_none(), "cache query must not fetch NZB or articles");
     for ids in [vec![sid.clone(),sid],vec!["../unsafe".into()],(0..257).map(|index|format!("{index:016x}")).collect()] {
         let response = request(serde_json::json!({"streamIds":ids}).to_string()).send().await.unwrap();
         assert_eq!(response.status(),StatusCode::BAD_REQUEST);
@@ -281,7 +296,7 @@ async fn bulk_readiness_is_authenticated_bounded_and_never_probes_sources() {
 }
 
 #[tokio::test]
-async fn startup_admission_deadline_leaves_source_unverified_and_retryable() {
+async fn startup_admission_deadline_is_temporarily_shared_and_retryable() {
     async fn check(provider_gate: bool) {
         use crate::pool::{background_admission_tests::gated_provider, DecodedFetch};
         let (secondary, release, entered, _, server) = gated_provider(2).await;
@@ -301,7 +316,7 @@ async fn startup_admission_deadline_leaves_source_unverified_and_retryable() {
             while entered.load(Ordering::SeqCst) == 0 { tokio::task::yield_now().await; }
         }).await.unwrap();
         let (url, _, indexer_server) = indexer(nzb(&["fixture.mp4"]), false).await;
-        let (st, path) = repairing_state(pool);
+        let mut st = buffered_state(pool);
         let sid = st.register(&url).await;
         // Exercise warm_startup's own ten-second deadline while its BODY is
         // queued, with a saturated primary and then a smaller saturated fallback.
@@ -309,20 +324,22 @@ async fn startup_admission_deadline_leaves_source_unverified_and_retryable() {
             warm_startup(st.clone(), sid.clone())).await.unwrap();
         assert!(result.is_err());
         assert_eq!(entered.load(Ordering::SeqCst), 1, "queued source must not issue BODY");
-        assert_eq!(st.source_readiness(&sid).status, "unverified");
+        assert_eq!(st.source_readiness(&sid).status, "unavailable");
+        assert!(st.source_readiness(&sid).retry_after_seconds.is_some_and(|s| s <= 30));
         assert!(st.lookup(&sid).unwrap().preparation_failure().is_none());
         assert!(!st.is_condemned(&url));
-        assert_eq!(st.repair.status(&sid).await.unwrap().charged_download_bytes, 0);
+        assert!(st.lookup(&sid).unwrap().loaded.lock().unwrap().is_none());
         release.add_permits(1);
         assert!(matches!(blocker.await.unwrap(), DecodedFetch::Found(_)));
+        assert!(warm_startup(st.clone(), sid.clone()).await.is_err(), "backoff held across viewers");
+        st.history = Arc::new(crate::source_history::SourceHistory::load(&st.db));
         warm_startup(st.clone(), sid.clone()).await.unwrap();
         assert_eq!(st.source_readiness(&sid).status, "ready", "capacity expiry must not poison the next attempt");
-        st.repair.cancel(&sid).await;
         drop(st);
         server.abort();
         indexer_server.abort();
         if let Some(task) = primary_server { task.abort(); }
-        let _ = std::fs::remove_dir_all(path);
+
     }
     tokio::join!(check(false), check(true));
 }

@@ -1,3 +1,4 @@
+import VelvetCore
 import Foundation
 
 /// One watch, counted independently of the release attempts used to play it.
@@ -61,7 +62,7 @@ struct RecoveryPlaybackMetrics {
         }
         // Even a seek that never resumes must stop hiding later network stalls.
         if seekTargetMs != nil && nowMs >= seekDeadlineMs { seekTargetMs = nil }
-        let next = state == "buffering" && hasPlayed && seekTargetMs == nil
+        let next = velvet_rebuffer(state == "buffering", true, hasPlayed, seekTargetMs != nil)
         if next && !rebuffering { rebufferCount += 1; currentRebufferMs = 0 }
         if !next { currentRebufferMs = 0 }
         rebuffering = next

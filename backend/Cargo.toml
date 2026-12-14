@@ -10,6 +10,7 @@ name = "velvet-backend"
 path = "src/main.rs"
 
 [dependencies]
+velvet-core = { path = "core" }
 tokio = { version = "1", features = ["full"] }
 tokio-rustls = "0.26"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }

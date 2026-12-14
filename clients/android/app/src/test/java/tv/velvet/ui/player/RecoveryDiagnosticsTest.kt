@@ -3,7 +3,6 @@ package tv.velvet.ui.player
 import org.junit.Assert.*
 import org.junit.Test
 import tv.velvet.data.streams.ExactRecoveryState
-import tv.velvet.data.streams.ExactRepairState
 
 class RecoveryDiagnosticsTest {
     @Test fun indexedVerifiedTimeIsShownWithoutExposingRawServerStatus() {
@@ -13,16 +12,20 @@ class RecoveryDiagnosticsTest {
         assertFalse(text.contains("private"))
     }
 
-    @Test fun repairPhaseAndDownloadUseFixedLabels() {
-        val state = ExactRecoveryState(enabled = true, verifiedAheadSeconds = 60.0)
-        assertTrue(recoveryDiagnosticText(state, ExactRepairState("ready", 1048576)).contains("PAR2 repair verified\nRepair budget used: 1.0 MiB"))
-        assertFalse(recoveryDiagnosticText(state, ExactRepairState("private upstream detail", -1)).contains("private"))
+    @Test fun checkingAndDisabledStatesAreDistinct() {
+        assertEquals("Waiting for recovery status from the backend.", recoveryDiagnosticText(null))
+        assertEquals("Read-ahead is disabled on this backend.", recoveryDiagnosticText(ExactRecoveryState()))
+        assertEquals("Checking ahead\nVerified time unavailable.", recoveryDiagnosticText(
+            ExactRecoveryState(enabled = true, status = "checking")))
+        assertEquals("Ahead verified\n60.0 s verified ahead", recoveryDiagnosticText(
+            ExactRecoveryState(enabled = true, status = "verified", verifiedAheadSeconds = 60.0)))
     }
 
     @Test fun unknownOrInvalidTimeNeverLooksLikeVerifiedPlayback() {
         for (seconds in listOf(null, -1.0, Double.NaN, Double.POSITIVE_INFINITY)) {
-            val text = recoveryDiagnosticText(ExactRecoveryState(enabled = true, verifiedAheadSeconds = seconds))
+            val text = recoveryDiagnosticText(ExactRecoveryState(enabled = true, status = "verified", verifiedAheadSeconds = seconds))
             assertTrue(text.contains("Verified time unavailable"))
+            assertFalse(text.contains("Ahead verified"))
         }
     }
 }

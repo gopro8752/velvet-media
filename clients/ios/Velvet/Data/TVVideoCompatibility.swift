@@ -1,3 +1,4 @@
+import VelvetCore
 import Foundation
 #if os(tvOS)
 import AVFoundation
@@ -12,16 +13,10 @@ struct TVVideoCompatibility: Equatable {
 
     func supports(title: String) -> Bool {
         let range = StreamTags.parse(title).first { $0.kind == .hdr }?.label
-        switch range {
-        case "Dolby Vision":
-            // The on-device demuxer handles Matroska and disc sources, and
-            // checks the actual video stream before setting display criteria.
-            return dolbyVision
-        case "HDR10+", "HDR10", "HDR": return hdr10
-        default:
-            if title.range(of: #"(?<![a-z0-9])hlg(?![a-z0-9])"#, options: [.regularExpression, .caseInsensitive]) != nil { return hlg }
-            return true
-        }
+        let pq = ["HDR10+", "HDR10", "HDR"].contains(range ?? "")
+        let isHLG = range == nil && title.range(of: #"(?<![a-z0-9])hlg(?![a-z0-9])"#,
+                                                options: [.regularExpression, .caseInsensitive]) != nil
+        return velvet_display(range == "Dolby Vision", pq, isHLG, dolbyVision, hdr10, hlg)
     }
 
     static func isDolbyCodec(_ code: String) -> Bool {

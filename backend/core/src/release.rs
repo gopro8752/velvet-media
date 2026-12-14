@@ -1,12 +1,5 @@
-//! Pure release-tag parser for the stream picker.
+//! Shared release parsing and ranking for the server and native clients.
 //!
-//! This is the crate's complete, tested release-parsing library (a Rust port of
-//! the app's StreamTags). The binary currently calls `quality`, `quality_rank`,
-//! and `is_3d` for server-side stream ordering; the full `parse`/`ReleaseTag`
-//! surface is retained for clients that want structured tags — hence the
-//! module-level allow.
-#![allow(dead_code)]
-//
 //! Release filenames (e.g. "Movie.2024.2160p.UHD.BluRay.REMUX.DV.HDR10.HEVC.TrueHD.7.1.Atmos-GROUP")
 //! are far too long for a picker tile: the details the viewer actually cares
 //! about (Dolby Vision, Atmos, codec, resolution, REMUX…) fall off the end
@@ -223,7 +216,11 @@ static RESOLUTION: [(&str, Tok); 4] = [
         tok(
             Boundary::NoAlnum,
             Boundary::NoAlnum,
-            &[&[Part::Lit("2160p")], &[Part::Lit("4k")], &[Part::Lit("uhd")]],
+            &[
+                &[Part::Lit("2160p")],
+                &[Part::Lit("4k")],
+                &[Part::Lit("uhd")],
+            ],
         ),
     ),
     (
@@ -236,11 +233,19 @@ static RESOLUTION: [(&str, Tok); 4] = [
     ),
     (
         "720p",
-        tok(Boundary::NoAlnum, Boundary::NoAlnum, &[&[Part::Lit("720p")]]),
+        tok(
+            Boundary::NoAlnum,
+            Boundary::NoAlnum,
+            &[&[Part::Lit("720p")]],
+        ),
     ),
     (
         "480p",
-        tok(Boundary::NoAlnum, Boundary::NoAlnum, &[&[Part::Lit("480p")]]),
+        tok(
+            Boundary::NoAlnum,
+            Boundary::NoAlnum,
+            &[&[Part::Lit("480p")]],
+        ),
     ),
 ];
 
@@ -270,7 +275,11 @@ static HDR: [(&str, Tok); 5] = [
     ),
     (
         "HDR10",
-        tok(Boundary::NoAlnum, Boundary::NoAlnum, &[&[Part::Lit("hdr10")]]),
+        tok(
+            Boundary::NoAlnum,
+            Boundary::NoAlnum,
+            &[&[Part::Lit("hdr10")]],
+        ),
     ),
     (
         "HDR",
@@ -325,7 +334,11 @@ static AUDIO_TRUEHD: Tok = tok(
     Boundary::NoAlpha,
     &[&[Part::Lit("true"), Part::OptSep, Part::Lit("hd")]],
 );
-static AUDIO_ATMOS: Tok = tok(Boundary::NoAlnum, Boundary::NoAlpha, &[&[Part::Lit("atmos")]]);
+static AUDIO_ATMOS: Tok = tok(
+    Boundary::NoAlnum,
+    Boundary::NoAlpha,
+    &[&[Part::Lit("atmos")]],
+);
 static AUDIO_DTSX: Tok = tok(
     Boundary::NoAlnum,
     Boundary::NoAlnum,
@@ -362,28 +375,52 @@ static AUDIO_DD: Tok = tok(
     ],
 );
 static AUDIO_AAC: Tok = tok(Boundary::NoAlnum, Boundary::NoAlpha, &[&[Part::Lit("aac")]]);
-static AUDIO_FLAC: Tok = tok(Boundary::NoAlnum, Boundary::NoAlpha, &[&[Part::Lit("flac")]]);
-static AUDIO_OPUS: Tok = tok(Boundary::NoAlnum, Boundary::NoAlpha, &[&[Part::Lit("opus")]]);
+static AUDIO_FLAC: Tok = tok(
+    Boundary::NoAlnum,
+    Boundary::NoAlpha,
+    &[&[Part::Lit("flac")]],
+);
+static AUDIO_OPUS: Tok = tok(
+    Boundary::NoAlnum,
+    Boundary::NoAlpha,
+    &[&[Part::Lit("opus")]],
+);
 
 // AUDIO_CHANNELS (one, optional).
 static CH_71: Tok = tok(Boundary::NoDigit, Boundary::NoDigit, &[&[Part::Lit("7.1")]]);
 static CH_51: Tok = tok(Boundary::NoDigit, Boundary::NoDigit, &[&[Part::Lit("5.1")]]);
 static CH_20: Tok = tok(Boundary::NoDigit, Boundary::NoDigit, &[&[Part::Lit("2.0")]]);
-static CH_STEREO: Tok = tok(Boundary::NoAlnum, Boundary::NoAlnum, &[&[Part::Lit("stereo")]]);
+static CH_STEREO: Tok = tok(
+    Boundary::NoAlnum,
+    Boundary::NoAlnum,
+    &[&[Part::Lit("stereo")]],
+);
 
 // EDITION (multiple, emitted in this fixed order).
 static EDITION: [(&str, Tok); 7] = [
     (
         "REMUX",
-        tok(Boundary::NoAlnum, Boundary::NoAlnum, &[&[Part::Lit("remux")]]),
+        tok(
+            Boundary::NoAlnum,
+            Boundary::NoAlnum,
+            &[&[Part::Lit("remux")]],
+        ),
     ),
     (
         "PROPER",
-        tok(Boundary::NoAlnum, Boundary::NoAlnum, &[&[Part::Lit("proper")]]),
+        tok(
+            Boundary::NoAlnum,
+            Boundary::NoAlnum,
+            &[&[Part::Lit("proper")]],
+        ),
     ),
     (
         "REPACK",
-        tok(Boundary::NoAlnum, Boundary::NoAlnum, &[&[Part::Lit("repack")]]),
+        tok(
+            Boundary::NoAlnum,
+            Boundary::NoAlnum,
+            &[&[Part::Lit("repack")]],
+        ),
     ),
     (
         "EXTENDED",
@@ -411,7 +448,11 @@ static EDITION: [(&str, Tok); 7] = [
     ),
     (
         "IMAX",
-        tok(Boundary::NoAlnum, Boundary::NoAlnum, &[&[Part::Lit("imax")]]),
+        tok(
+            Boundary::NoAlnum,
+            Boundary::NoAlnum,
+            &[&[Part::Lit("imax")]],
+        ),
     ),
     (
         "10-bit",
@@ -484,7 +525,12 @@ pub fn quality(title: &str) -> Option<&'static str> {
 /// Numeric quality rank for sorting (higher = better): 4K=4, 1080p=3, 720p=2,
 /// 480p=1, unknown=0.
 pub fn quality_rank(title: &str) -> u8 {
-    match quality(title) {
+    let lowered = title.to_lowercase();
+    resolution(first_match(&RESOLUTION, lowered.as_bytes()))
+}
+
+fn resolution(label: Option<&str>) -> u8 {
+    match label {
         Some("4K") => 4,
         Some("1080p") => 3,
         Some("720p") => 2,
@@ -499,7 +545,11 @@ pub fn quality_rank(title: &str) -> u8 {
 /// HDR10 base layer.
 pub fn hdr_rank(title: &str) -> u8 {
     let lowered = title.to_lowercase();
-    match first_match(&HDR, lowered.as_bytes()) {
+    dynamic_range(lowered.as_bytes())
+}
+
+fn dynamic_range(bytes: &[u8]) -> u8 {
+    match first_match(&HDR, bytes) {
         Some("Dolby Vision") => 3,
         Some("HDR10+") => 2,
         Some("HDR10") | Some("HDR") => 1,
@@ -513,7 +563,11 @@ pub fn hdr_rank(title: &str) -> u8 {
 /// DTS=2 > DD+/DD=1 > AAC/FLAC/OPUS/unknown=0.
 pub fn audio_rank(title: &str) -> u8 {
     let lowered = title.to_lowercase();
-    match audio_label(lowered.as_bytes()) {
+    audio(lowered.as_bytes())
+}
+
+fn audio(bytes: &[u8]) -> u8 {
+    match audio_label(bytes) {
         Some("TrueHD Atmos") => 7,
         Some("DTS-X") => 6,
         Some("TrueHD") => 5,
@@ -531,18 +585,44 @@ pub fn is_remux(title: &str) -> bool {
     contains(&EDITION[0].1, lowered.as_bytes())
 }
 
-/// THE stream ordering — best playable quality first:
-/// 2D > 3D, then resolution, remux, dynamic range (DoVi > HDR10+ > HDR10/HDR),
-/// audio (TrueHD Atmos > DTS-X > TrueHD > DTS-HD MA > …), then size.
-/// Shared by the resolver endpoint and the pre-warm engine so they always agree.
+/// Ascending key. The readiness class overrides release quality. Size is
+/// deliberately a separate tie breaker so no precision is lost on large remuxes.
+/// A matching explicit preference can prefer a lower resolution, never 3D.
+pub fn rank(title: &str, label: &str, preferred: &str, readiness: u8) -> u32 {
+    let lowered = title.to_lowercase();
+    let t = lowered.as_bytes();
+    let q = match label.to_ascii_lowercase().as_str() {
+        "4k" | "2160p" => 4,
+        "1080p" => 3,
+        "720p" => 2,
+        "480p" => 1,
+        _ => resolution(first_match(&RESOLUTION, t)),
+    };
+    let matched = match preferred.to_ascii_lowercase().as_str() {
+        "4k" | "2160p" => q == 4,
+        "1080p" => q == 3,
+        "720p" => q == 2,
+        "480p" => q == 1,
+        _ => false,
+    };
+    let fields = [
+        readiness.min(2),
+        contains(&THREE_D, t) as u8,
+        !matched as u8,
+        4 - q,
+        !contains(&EDITION[0].1, t) as u8,
+        3 - dynamic_range(t),
+        7 - audio(t),
+    ];
+    fields.into_iter().fold(0u32, |key, v| key << 3 | v as u32)
+}
+
+pub fn sort_key(title: &str, size: u64) -> (u32, std::cmp::Reverse<u64>) {
+    (rank(title, "", "", 1), std::cmp::Reverse(size))
+}
+
 pub fn cmp_streams(a_title: &str, a_size: u64, b_title: &str, b_size: u64) -> std::cmp::Ordering {
-    is_3d(a_title)
-        .cmp(&is_3d(b_title))
-        .then(quality_rank(b_title).cmp(&quality_rank(a_title)))
-        .then(is_remux(b_title).cmp(&is_remux(a_title)))
-        .then(hdr_rank(b_title).cmp(&hdr_rank(a_title)))
-        .then(audio_rank(b_title).cmp(&audio_rank(a_title)))
-        .then(b_size.cmp(&a_size))
+    sort_key(a_title, a_size).cmp(&sort_key(b_title, b_size))
 }
 
 // ---------------------------------------------------------------------------
@@ -690,13 +770,13 @@ mod tests {
         // "3d" glued to alphanumerics on either side must not fire.
         assert!(!is_3d("3dfx.Voodoo.1998.1080p")); // 3d followed by 'f'
         assert!(!is_3d("wd3drive.2020.1080p")); // 3d surrounded by letters
-        // "hou" inside a word.
+                                                // "hou" inside a word.
         assert!(!is_3d("Grindhouse.2007.1080p.BluRay"));
         assert!(!is_3d("Thousand.Suns.2019.720p"));
         // "sbs" mid-word.
         assert!(!is_3d("absbsc.2020.1080p"));
         assert!(!is_3d("Newsboys.Documentary.720p")); // no "sbs" substring, sanity
-        // "over"/"under" only counts as the joined stereoscopic token.
+                                                      // "over"/"under" only counts as the joined stereoscopic token.
         assert!(!is_3d("Discover.the.World.2021.1080p"));
         assert!(!is_3d("Underworld.2003.1080p.BluRay"));
         assert!(!is_3d("Nothing.To.See.Here.720p"));
@@ -732,11 +812,14 @@ mod tests {
         ];
         v.sort_by(|a, b| cmp_streams(a.0, a.1, b.0, b.1));
         assert_eq!(v[0].0, dovi_remux); // remux + DV + TrueHD Atmos wins outright
-        assert_eq!(v[1].0, dtshd_enc);  // then better audio among 4K encodes
-        assert_eq!(v[2].0, big_hdr10);  // sheer size no longer buys the top slot
-        assert_eq!(v[3].0, full_hd);    // resolution still trumps everything below 4K
-        // And 3D always sinks.
-        let mut w = [("Movie.2160p.3D.SBS.TrueHD-X", 80u64), ("Movie.1080p.WEB.AAC-Y", 2)];
+        assert_eq!(v[1].0, dtshd_enc); // then better audio among 4K encodes
+        assert_eq!(v[2].0, big_hdr10); // sheer size no longer buys the top slot
+        assert_eq!(v[3].0, full_hd); // resolution still trumps everything below 4K
+                                     // And 3D always sinks.
+        let mut w = [
+            ("Movie.2160p.3D.SBS.TrueHD-X", 80u64),
+            ("Movie.1080p.WEB.AAC-Y", 2),
+        ];
         w.sort_by(|a, b| cmp_streams(a.0, a.1, b.0, b.1));
         assert_eq!(w[0].0, "Movie.1080p.WEB.AAC-Y");
     }
@@ -835,5 +918,19 @@ mod tests {
         assert!(parse("Just.A.Plain.Movie.Title.2020").is_empty());
         assert!(!is_3d("Just.A.Plain.Movie.Title.2020"));
         assert_eq!(quality("Just.A.Plain.Movie.Title.2020"), None);
+    }
+}
+
+#[cfg(test)]
+mod rank_tests {
+    use super::*;
+    #[test]
+    fn device_preferences_and_readiness() {
+        let hd = rank("Show.1080p", "", "1080p", 1);
+        let uhd = rank("Show.DV.REMUX", "2160p", "1080p", 1);
+        assert!(hd < uhd);
+        assert!(rank("Show.720p", "", "", 0) < hd);
+        assert!(rank("Show.3D.1080p", "", "1080p", 1) > uhd);
+        assert!(rank("Show", "4K", "2160p", 1) < hd);
     }
 }

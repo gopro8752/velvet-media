@@ -4,6 +4,8 @@ Velvet is a remote-first media client built with Kotlin, Compose for TV, Media3,
 
 This repository contains the client software, not a media library, provider subscription, API credential, or hosted backend. Configure services you are entitled to use. See the [repository setup](../../README.md) for the other components.
 
+Home uses the familiar featured title, Continue Watching, My List and collection rows. Press Back to toggle the floating dock on browsing pages. From Details, Back returns to the previous page.
+
 ## First launch
 
 Open **Settings** from the dock. Configure:
@@ -19,11 +21,13 @@ The playback reporter sends title/profile/device information and measured playin
 
 ## Build
 
-Use JDK 17 and the Android command-line tools or Android Studio. Install Android SDK Platform 37.2 and the build tools requested by Gradle. Set `ANDROID_HOME` to your SDK directory, or create an untracked `local.properties` containing `sdk.dir=/path/to/android-sdk`.
+Install Rust via rustup, Android NDK 28.2.13676358, JDK 17 and the Android command-line tools or Android Studio. Gradle builds the [shared Rust core](../../backend/core/README.md) and JNI adapter for the selected architectures. The unit tests build a host copy of the same native library. Install Android SDK Platform 37.2 and the build tools requested by Gradle. Set `ANDROID_HOME` to your SDK directory, or create an untracked `local.properties` containing `sdk.dir=/path/to/android-sdk`.
 
 ```sh
 export JAVA_HOME=/path/to/jdk-17
 export ANDROID_HOME=/path/to/android-sdk
+sdkmanager "ndk;28.2.13676358"
+rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
 ./gradlew :app:testStableDebugUnitTest :app:assembleStableRelease :app:lintStableRelease
 node --test tests/sports-startup.test.cjs
 ```
@@ -51,20 +55,21 @@ Both are saved on this device. **Reset blocked releases** reverses the blocks fo
 the current title, including when every source has been blocked.
 
 The mainline app reports playback position, measured duration, buffered position,
-a temporary session ID, and a seek generation to the configured backend's
-`/stream/:id/playback` endpoint while a native stream is open; leaving playback
-sends a stop. This lets the server verify upcoming data, repair missing articles
-before playback reaches them when possible, and attribute results to the watch
-in the admin dashboard. Other sources and older servers keep normal fallback
-behavior. Position reports contain no title, profile, or provider secret.
+a temporary session ID and a seek generation to the configured backend's
+`/stream/:id/playback` endpoint. Leaving playback sends a stop. These reports
+let the server check upcoming data and prepare an alternate source. Position
+reports contain no title, profile or provider secret.
 
-**Playback options → Stream recovery** shows server status and verified seconds ahead
-only when the backend has a trustworthy media-time index, plus PAR2 phase and charged repair
-download budget when available (including conservative charges for partial failures). A missing index displays
-an explicit unavailable value. Repairs do not add a toast or overlay to playback.
-Fresh recovery work can defer speculative source changes; actual player errors and
-the ordinary stall deadline still fail over. A different release is not guaranteed
-to preserve the same scene, audio, or encoding boundaries.
+**Playback options → Stream recovery** shows the server's read-ahead status and
+verified seconds ahead when the server has a reliable media-time index. An
+unavailable estimate stays explicitly unavailable. The client and backend use
+source failover without PAR2 repair. Different releases may have different
+timing or audio.
+
+On automatic starts with a viable untried alternative, the player can switch
+after two seconds without metadata, buffer or playback progress. Manual
+selection, seeks, resumes and Send to TV keep the normal startup allowance.
+A verified alternative can be used without waiting for a new readiness check.
 
 ### Isolated development install
 

@@ -1,5 +1,7 @@
 package tv.velvet.ui.player
 
+import tv.velvet.core.VelvetCore
+
 import android.util.Log
 import androidx.annotation.OptIn
 import androidx.lifecycle.ViewModel
@@ -138,7 +140,6 @@ data class PlayerUiState(
     val canBlockCurrentRelease: Boolean = false,
     val groupActionError: String? = null,
     val recoveryDiagnostics: ExactRecoveryState? = null,
-    val repairDiagnostics: ExactRepairState? = null,
     /** Display name of the active embedded subtitle track; null = subtitles off. */
     val subtitleLabel: String? = null,
     val subtitleAvailable: Boolean = false,
@@ -386,6 +387,7 @@ class PlayerViewModel(
             telemetry.observe()
             when (playbackState) {
                 Player.STATE_READY -> {
+                    failoverWatchdog.metadataReceived(android.os.SystemClock.elapsedRealtime())
                     if (rejectUnsupportedVideo(player.currentTracks)) return
                     // Playback is live again — the failover pill has served its purpose.
                     _state.update { it.copy(isBuffering = false, switchingSource = false) }
@@ -420,6 +422,10 @@ class PlayerViewModel(
         }
 
         override fun onTracksChanged(tracks: Tracks) {
+            if (failoverWatchdog.fastStartup && tracks.groups.any { it.type == C.TRACK_TYPE_VIDEO || it.type == C.TRACK_TYPE_AUDIO } &&
+                player.currentMediaItem?.localConfiguration?.uri?.toString() == currentStream?.url) {
+                failoverWatchdog.metadataReceived(android.os.SystemClock.elapsedRealtime())
+            }
             if (rejectUnsupportedVideo(tracks)) return
             handleTracksChanged(tracks)
         }
@@ -698,11 +704,11 @@ class PlayerViewModel(
                 (row.season != curSeason || row.episode != curEpisode))
         ) return null
         if (row.positionMs < RESUME_MIN_MS) return null
-        if (row.durationMs > 0 && row.positionMs >= row.durationMs * 95 / 100) return null
+        if (VelvetCore.completed(row.positionMs, row.durationMs)) return null
         return PendingSeek(row.positionMs, guardNearEnd = true)
     }
 
-    private suspend fun startStreamsAndPlay() {
+    private suspend fun startStreamsAndPlay(reason: SourceSwitchReason = SourceSwitchReason.AUTOMATIC) {
         if (handoffLease != null && !handoffFinished) {
             val exact = container.tvHandoffApi.playbackStream(handoffLease.handoff)
             if (isBlocked(exact)) {
@@ -747,7 +753,7 @@ class PlayerViewModel(
             if (streams.none(::isDisplayCompatible)) "No streams compatible with this display are available. Try an SDR source."
             else if (prepared.all.isEmpty()) "No unblocked streams are available. Open Playback options to reset blocked releases."
             else "These sources are temporarily unavailable. Choose a stream or try again.", true)
-        else play(pick)
+        else play(pick, reason)
     }
 
     /** Consult concurrent cached preparation; never open sources serially just to rank them. */
@@ -779,8 +785,10 @@ class PlayerViewModel(
         val sorted: List<StreamOption> =
             runCatching { streamRepo.sortStreams(complete.filter(::isSelectable), settings.preferredQuality) }
                 .getOrDefault(complete.filter(::isSelectable))
+        val requestedAt = System.nanoTime() / 1_000_000
         val readiness = container.streamRecoveryApi.startupReadiness(sorted, refreshReadiness, waitForReadyMs = 3_500)
-        val healthy = startupCandidates(sorted, readiness, ::rankOf)
+        val observed = sorted.map { it.withObservedReadiness(readiness, requestedAt) }
+        val healthy = startupCandidates(observed, readiness, ::rankOf)
         // Keep explicit group continuity without delaying first playback on probe batches.
         val hint = handoffLease?.handoff?.sourceHint?.takeIf { !handoffFinished }
         val promoted = hint?.let { source ->
@@ -791,10 +799,10 @@ class PlayerViewModel(
         } ?: lastBingeGroup?.let { group ->
             healthy.firstOrNull { it.bingeGroup == group && rankOf(it) != 2 }
         }
-        val ordered = startupCandidates(sorted, readiness, ::rankOf, promoted)
+        val ordered = startupCandidates(observed, readiness, ::rankOf, promoted)
         return PreparedStreams(
             raw = streams,
-            all = sorted,
+            all = observed,
             candidates = ordered
                 .distinctBy { it.url }
                 .filterNot { it.url in blacklistedUrls },
@@ -852,7 +860,10 @@ class PlayerViewModel(
         else if (currentStream != null && currentStream?.url != stream.url) telemetry.sourceSwitch()
         currentStream = stream
         val sourceGeneration = recoveryBudget.sourceChanged()
-        failoverWatchdog.reset(android.os.SystemClock.elapsedRealtime())
+        val automaticStart = reason == SourceSwitchReason.AUTOMATIC && handoffLease == null &&
+            pendingSeek == null && lastKnownPositionMs == 0L && lastKnownDurationMs == 0L
+        failoverWatchdog.reset(android.os.SystemClock.elapsedRealtime(),
+            fastStartup = automaticStart && hasStartupAlternative())
         stream.bingeGroup?.let { lastBingeGroup = it }
         if (target.type == MediaType.SHOW && handoffAccepted) reportPlayAndWatchForIntro(stream)
         val mediaHeaders = if (BuildConfig.EXACT_RECOVERY) {
@@ -889,7 +900,6 @@ class PlayerViewModel(
                 canChooseStream = false,
                 currentStreamUrl = stream.url,
                 recoveryDiagnostics = null,
-                repairDiagnostics = null,
                 canBlockCurrentRelease = canBlockCurrentRelease(),
                 isBuffering = true,
             )
@@ -900,7 +910,7 @@ class PlayerViewModel(
         val seek = pendingSeek ?: return
         pendingSeek = null
         val dur = player.duration
-        if (seek.guardNearEnd && dur > 0 && seek.positionMs >= dur * 95 / 100) return
+        if (seek.guardNearEnd && dur > 0 && VelvetCore.completed(seek.positionMs, dur)) return
         player.seekTo(seek.positionMs.coerceAtLeast(0L))
         resetStallDeadline()
         requestRecoveryPreparation()
@@ -984,6 +994,12 @@ class PlayerViewModel(
         selectFallback(error)
     }
 
+    private fun hasStartupAlternative() = hasStartupAlternative(
+        candidates, currentStream?.url, blacklistedUrls,
+        verdictRank = { _state.value.episodeVerdicts[it.url]?.sortRank ?: 1 },
+        selectable = ::isSelectable,
+    )
+
     private fun selectFallback(error: PlaybackException) {
         if (swapping || queueAdvancing || queueDetached || queueClosed || hostStopped) return
         pendingSourceFailure = error
@@ -992,20 +1008,34 @@ class PlayerViewModel(
         val identity = curSeason to curEpisode
         // Use the full quality-ordered list: earlier cooldowns may have expired,
         // and cached prefetch ordering must not hide newly prepared alternatives.
-        val remaining = _state.value.streams.filter { it.url != failedUrl && it.url !in blacklistedUrls && isSelectable(it) }
+        val requiredParts = currentEpisodeMeta?.parts?.map { it.name }.orEmpty()
+        val remaining = _state.value.streams.filter {
+            it.url != failedUrl && it.url !in blacklistedUrls && isSelectable(it) &&
+                EpisodeMatch.coversGroup(it.title, requiredParts)
+        }
+        val fastStartup = failoverWatchdog.fastStartup && hasStartupAlternative()
         recoveryJob?.cancel()
         // Stop the failed/synthetic-watchdog load while consulting cached state.
         // These requests never open another stream or spend a source-switch retry.
         player.stop()
         _state.update { it.copy(switchingSource = true, checkingSources = true) }
         fallbackSelectionJob = viewModelScope.launch {
-            val readiness = container.streamRecoveryApi.startupReadiness(remaining, forceRefresh = true, waitForReadyMs = 2_000)
+            val requestedAt = System.nanoTime() / 1_000_000
+            val readiness = fallbackReadiness(remaining, requestedAt, fastStartup,
+                verdictRank = { _state.value.episodeVerdicts[it.url]?.sortRank ?: 1 }) { waitMs ->
+                container.streamRecoveryApi.startupReadiness(remaining, forceRefresh = true, waitForReadyMs = waitMs)
+            }
             if (currentStream?.url != failedUrl || identity != curSeason to curEpisode ||
                 swapping || queueAdvancing || queueDetached || queueClosed || hostStopped) return@launch
             fallbackSelectionJob = null
-            val next = startupCandidates(remaining, readiness,
-                verdictRank = { _state.value.episodeVerdicts[it.url]?.sortRank ?: 1 }, preferred = preferred,
-                preferPreparedPosition = recoveryBudget.sourceEstablished).firstOrNull()
+            val observed = remaining.filter { it.url !in blacklistedUrls && isSelectable(it) }
+                .map { it.withObservedReadiness(readiness, requestedAt) }
+            val byUrl = observed.associateBy { it.url }
+            _state.update { state -> state.copy(streams = state.streams.map { byUrl[it.url] ?: it }) }
+            candidates = startupCandidates(observed, readiness,
+                verdictRank = { _state.value.episodeVerdicts[it.url]?.sortRank ?: 1 },
+                preferred = preferred?.let { byUrl[it.url] }, preferPreparedPosition = recoveryBudget.sourceEstablished)
+            val next = candidates.firstOrNull()
             if (next != null && recoveryBudget.tryCandidateSwitch()) {
                 Log.w(TAG, "stream failed (${error.errorCodeName}) — selecting another untried source " +
                     "at ${lastKnownPositionMs}ms; mid-play recovery ${recoveryBudget.automaticAttempts}/$MAX_AUTO_RETRIES")
@@ -1040,7 +1070,7 @@ class PlayerViewModel(
         recoveryRevision++
         recoveryPrepareRequested = true
         preparedFallback = null
-        if (BuildConfig.EXACT_RECOVERY) _state.update { it.copy(recoveryDiagnostics = null, repairDiagnostics = null) }
+        if (BuildConfig.EXACT_RECOVERY) _state.update { it.copy(recoveryDiagnostics = null) }
     }
 
     /** Report playback for exact recovery and keep an alternate available as ordinary fallback. */
@@ -1092,7 +1122,7 @@ class PlayerViewModel(
                     // A seek while the request was in flight invalidates the old warm point.
                     if (revision != recoveryRevision) continue
                     val exactRecovery = health?.exactRecovery?.takeIf { BuildConfig.EXACT_RECOVERY }
-                    _state.update { it.copy(recoveryDiagnostics = exactRecovery, repairDiagnostics = health?.repair?.takeIf { BuildConfig.EXACT_RECOVERY }) }
+                    _state.update { it.copy(recoveryDiagnostics = exactRecovery) }
                     preparedFallback = health?.takeIf { preparedRevision == revision }?.let {
                         StreamRecoveryApi.preparedCandidate(stream, it, candidates, requestedFraction)
                             ?.takeIf { candidate -> candidate.url !in blacklistedUrls && isSelectable(candidate) }
@@ -1149,7 +1179,7 @@ class PlayerViewModel(
         hostStopped = false
         resetStallDeadline()
         if (recoveryJob?.isActive != true) currentStream?.let(::watchRecovery)
-        // Leaving playback cancels expensive repair. If that interrupted a paused
+        // If leaving playback interrupted a paused
         // network read, prepare the same resource/position when the viewer resumes.
         if (BuildConfig.EXACT_RECOVERY && currentStream != null && player.playerError != null) player.prepare()
         player.play()
@@ -1169,7 +1199,7 @@ class PlayerViewModel(
         requestRecoveryPreparation()
         // Seeking out of the ended/credits zone resumes playback (playWhenReady is true):
         // let the episode end "again" later, and drop a stale EndChoice card.
-        if (wasEnded || (dur != null && clamped < dur * 95 / 100)) {
+        if (wasEnded || (dur != null && !VelvetCore.completed(clamped, dur))) {
             endedHandled = false
             if (_state.value.upNext is UpNextUi.EndChoice) {
                 _state.update { it.copy(upNext = UpNextUi.Hidden) }
@@ -1224,9 +1254,9 @@ class PlayerViewModel(
             if (lastKnownPositionMs > 1_000) {
                 pendingSeek = PendingSeek(lastKnownPositionMs, guardNearEnd = false)
             }
-            play(s)
+            play(s, SourceSwitchReason.MANUAL)
         } else if (imdbId != null) {
-            viewModelScope.launch { startStreamsAndPlay() }
+            viewModelScope.launch { startStreamsAndPlay(SourceSwitchReason.MANUAL) }
         } else load()
     }
 
@@ -1293,6 +1323,13 @@ class PlayerViewModel(
         }
     }
 
+    // Rebuilding the picker from raw resolver output would restore old readiness
+    // hints and lose the most recent poll's verdict on the next automatic switch.
+    private fun visibleAfterBlocks(previous: List<StreamOption>): List<StreamOption> {
+        val existing = previous.associateBy { it.url }
+        return allResolvedStreams.ifEmpty { previous }.filter(::isSelectable).map { existing[it.url] ?: it }
+    }
+
     private fun applyBlockedMovieReleases(releases: List<String>) {
         val changed = blockedMovieReleases != releases
         blockedMovieReleases = releases
@@ -1302,7 +1339,7 @@ class PlayerViewModel(
         }
         candidates = candidates.filter(::isSelectable)
         _state.update {
-            val visible = (allResolvedStreams.takeIf { all -> all.isNotEmpty() } ?: it.streams).filter(::isSelectable)
+            val visible = visibleAfterBlocks(it.streams)
             it.copy(blockedMovieReleaseCount = releases.size, canBlockCurrentRelease = canBlockCurrentRelease(),
                 streams = visible, canChooseStream = (it.canChooseStream && visible.isNotEmpty()) || releases.isNotEmpty())
         }
@@ -1341,7 +1378,7 @@ class PlayerViewModel(
         blockedGroups = groups
         candidates = candidates.filter(::isSelectable)
         _state.update {
-            val visibleStreams = (allResolvedStreams.takeIf { all -> all.isNotEmpty() } ?: it.streams).filter(::isSelectable)
+            val visibleStreams = visibleAfterBlocks(it.streams)
             it.copy(blockedGroups = groups, canBlockCurrentRelease = canBlockCurrentRelease(),
                 streams = visibleStreams,
                 canChooseStream = it.canChooseStream && (visibleStreams.isNotEmpty() || groups.isNotEmpty()))
@@ -1553,6 +1590,7 @@ class PlayerViewModel(
                         bufferedPositionMs = buf, durationMs = dur,
                         buffering = player.playbackState == Player.STATE_BUFFERING,
                         inPlaceRetryUntilMs = recoveryBudget.retryUntilMs,
+                        fallbackAvailable = !failoverWatchdog.fastStartup || hasStartupAlternative(),
                         isPlaying = player.isPlaying, playWhenReady = player.playWhenReady,
                         suppressed = player.playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE,
                         eligible = handoffAccepted && !hostStopped && !swapping && !queueAdvancing && !queueDetached && !queueClosed,
@@ -1608,7 +1646,7 @@ class PlayerViewModel(
         if (isQueue || details == null) return
         if (positionMs < 5_000) return
         runCatching {
-            if (durationMs > 0 && positionMs >= durationMs * 95 / 100) {
+            if (VelvetCore.completed(positionMs, durationMs)) {
                 if (target.type == MediaType.SHOW) {
                     markWatched(season, episode)
                     val next = awaitNextEpisode()

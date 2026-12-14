@@ -32,8 +32,8 @@ mod nntp;
 mod nzb;
 mod pool;
 mod recovery_metrics;
-mod release;
-mod repair;
+use velvet_core::release;
+mod source_history;
 mod resolver;
 mod roku_audio;
 mod roku_live;
@@ -114,7 +114,7 @@ async fn serve() -> anyhow::Result<()> {
         saved_categories::migrate(&conn).context("migrate saved categories")?;
     }
 
-    let pool = pool::Pool::new_verified(&cfg.providers, cfg.repair.enabled);
+    let pool = pool::Pool::new_verified(&cfg.providers, true);
     tracing::info!(
         startup_sources = warm::discovery_capacity(pool.primary_capacity()),
         background_requests = pool.background_request_capacity(),
@@ -141,11 +141,10 @@ async fn serve() -> anyhow::Result<()> {
         pool.clone(),
         http.clone(),
         db.clone(),
-        cfg.repair.clone(),
         cfg.stream_buffer.clone(),
         format!("http://127.0.0.1:{}", cfg.port),
     );
-    if cfg.repair.enabled {
+    {
         let dir = std::path::Path::new(&cfg.db_path)
             .parent()
             .filter(|p| !p.as_os_str().is_empty())

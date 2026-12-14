@@ -1,0 +1,4 @@
+module VelvetCore {
+    header "velvet.h"
+    export *
+}

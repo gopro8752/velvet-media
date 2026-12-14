@@ -85,6 +85,10 @@ pub fn init(db: &Db) -> anyhow::Result<()> {
         "INSERT OR IGNORE INTO recovery_metrics_meta(key,value) VALUES('collected_at',?1)",
         [now_ms()],
     )?;
+    db.lock().unwrap().execute(
+        "INSERT OR IGNORE INTO recovery_metrics_meta(key,value) VALUES('sources_collected_at',?1)",
+        [now_ms()],
+    )?;
     Ok(())
 }
 
@@ -102,33 +106,6 @@ pub struct Recorder {
 impl Recorder {
     pub fn new(db: Db) -> anyhow::Result<Self> {
         init(&db)?;
-        // An in-memory repair cannot survive a backend restart. Preserve that
-        // uncertainty as cancellation, never invent success or leave an old job
-        // permanently shown as active. There is one recorder per backend.
-        {
-            let mut conn = db.lock().unwrap();
-            let pending: Vec<String> = {
-                let mut statement = conn.prepare("SELECT payload FROM recovery_events s WHERE kind='repair_job_started' AND NOT EXISTS(SELECT 1 FROM recovery_events t WHERE t.kind='repair_job' AND t.job_id=s.job_id)")?;
-                let rows = statement.query_map([], |row| row.get(0))?;
-                rows.collect::<Result<_, _>>()?
-            };
-            let tx = conn.transaction()?;
-            for payload in pending {
-                let Ok(started) = serde_json::from_str::<RecoveryEvent>(&payload) else {
-                    continue;
-                };
-                let Some(job) = started.job_id else {
-                    continue;
-                };
-                let mut event =
-                    RecoveryEvent::new("repair_job", &started.stream_id, &job, &started.trigger);
-                event.job_id = Some(job);
-                event.outcome = Some("cancelled".into());
-                event.reason = Some("backend_restart".into());
-                tx.execute("INSERT OR IGNORE INTO recovery_events(event_id,occurred_at,kind,stream_id,job_id,playback_session_id,payload) VALUES(?1,?2,?3,?4,?5,NULL,?6)", params![event.event_id,event.occurred_at,event.kind,event.stream_id,event.job_id,serde_json::to_string(&event)?])?;
-            }
-            tx.commit()?;
-        }
         let (tx, rx) = std::sync::mpsc::sync_channel::<RecoveryEvent>(4096);
         let dropped = Arc::new(AtomicU64::new(0));
         let lost = dropped.clone();
@@ -179,6 +156,46 @@ impl Recorder {
             seen: Arc::new(std::sync::Mutex::new(Default::default())),
         })
     }
+    /// Never retain arbitrary upstream errors. Count a confirmed source once
+    /// per UTC day regardless of simultaneous background and foreground reads.
+    pub fn source_rejected(&self, sid: &str, reason: &str) {
+        let reason = match reason {
+            "article_corrupt" | "article could not be decoded" => "article_corrupt",
+            "article_missing" | "article missing on all providers" => "article_missing",
+            reason if reason.ends_with(" segments confirmed missing") => "article_missing",
+            _ => "other",
+        };
+        self.source_event("source_rejected", sid, None, reason);
+    }
+
+    /// A skip can come from discovery before there is a client session.
+    /// Only direct, validated session IDs can be linked to a watch.
+    pub fn source_skipped(&self, sid: &str, session: Option<&str>) {
+        self.source_event(
+            "source_skipped",
+            sid,
+            session.filter(|s| valid_session(s)),
+            "known_bad",
+        );
+    }
+
+    fn source_event(&self, kind: &str, sid: &str, session: Option<&str>, reason: &str) {
+        if sid.len() != 16 || !sid.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return;
+        }
+        let timestamp = now_ms();
+        let key = format!(
+            "{}:{sid}:{}",
+            timestamp.div_euclid(86_400_000),
+            session.unwrap_or("")
+        );
+        let mut event = RecoveryEvent::new(kind, sid, &key, "source_history");
+        event.occurred_at = timestamp;
+        event.playback_session_id = session.map(str::to_owned);
+        event.reason = Some(reason.into());
+        self.record(event);
+    }
+
     pub fn record(&self, event: RecoveryEvent) {
         let mut seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
         if seen.0.contains(&event.event_id) {
@@ -242,30 +259,49 @@ mod tests {
         );
     }
     #[test]
-    fn interrupted_job_is_cancelled_on_restart_without_claiming_success_or_duration() {
+    fn restart_preserves_historical_records_without_synthesizing_new_events() {
         let db = Arc::new(std::sync::Mutex::new(
             rusqlite::Connection::open_in_memory().unwrap(),
         ));
         init(&db).unwrap();
-        let mut event = RecoveryEvent::new("repair_job_started", "source", "job", "ahead");
-        event.job_id = Some("job".into());
-        db.lock().unwrap().execute("INSERT INTO recovery_events(event_id,occurred_at,kind,stream_id,job_id,payload) VALUES(?1,?2,?3,?4,?5,?6)",params![event.event_id,event.occurred_at,event.kind,event.stream_id,event.job_id,serde_json::to_string(&event).unwrap()]).unwrap();
+        db.lock().unwrap().execute("INSERT INTO recovery_events(event_id,occurred_at,kind,stream_id,job_id,payload) VALUES('old',?1,'repair_job_started','stream','job','{}')", [now_ms()]).unwrap();
         let _recorder = Recorder::new(db.clone()).unwrap();
-        let payload: String = db
+        let count = db
             .lock()
             .unwrap()
-            .query_row(
-                "SELECT payload FROM recovery_events WHERE kind='repair_job'",
-                [],
-                |r| r.get(0),
-            )
+            .query_row("SELECT count(*) FROM recovery_events", [], |row| {
+                row.get::<_, i64>(0)
+            })
             .unwrap();
-        let terminal: RecoveryEvent = serde_json::from_str(&payload).unwrap();
-        assert_eq!(terminal.outcome.as_deref(), Some("cancelled"));
-        assert_eq!(terminal.reason.as_deref(), Some("backend_restart"));
-        assert_eq!(terminal.duration_ms, None);
-        assert_eq!(terminal.recovered_bytes, None);
+        assert_eq!(count, 1);
     }
+
+    #[test]
+    fn source_events_deduplicate_by_source_and_viewer_without_exposing_inputs() {
+        let db = Arc::new(std::sync::Mutex::new(
+            rusqlite::Connection::open_in_memory().unwrap(),
+        ));
+        let recorder = Recorder::new(db.clone()).unwrap();
+        let sid = "1234567890abcdef";
+        for _ in 0..5 {
+            recorder.source_rejected(sid, "secret-upstream-status");
+            recorder.source_rejected("https://secret.invalid", "article_missing");
+            recorder.source_skipped(sid, None);
+            recorder.source_skipped(sid, Some("https://secret.invalid"));
+            recorder.source_skipped(sid, Some("viewer-1"));
+        }
+        for _ in 0..100 {
+            let (count, unsafe_rows): (i64,i64) = db.lock().unwrap().query_row(
+                "SELECT count(*),count(CASE WHEN payload LIKE '%secret%' THEN 1 END) FROM recovery_events", [], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
+            assert_eq!(unsafe_rows, 0);
+            if count == 3 {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("expected one rejection, one shared skip and one watch-specific skip");
+    }
+
     #[test]
     fn session_identity_is_bounded_and_not_an_arbitrary_header() {
         assert!(valid_session("test-session-123"));

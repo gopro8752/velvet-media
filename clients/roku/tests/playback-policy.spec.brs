@@ -62,6 +62,29 @@ sub main()
     expect(VAutomaticSourceIndex(ordered, attempts) = 2, "unknown candidate remains eligible when verified sources fail")
     attempts[ordered[2].url] = true
     expect(VAutomaticSourceIndex(ordered, attempts) = -1, "automatic selection skips temporarily unavailable sources")
+    ' Collecting IDs for a failed refresh must leave unavailable candidates excluded.
+    ids = VStartupSnapshotIds(ordered, attempts)
+    expect(ids.Count() = 1 and ids[0] = "0000000000000003", "only untried IDs are polled, including unavailable IDs that can recover")
+    expect(VAutomaticSourceIndex(ordered, attempts) = -1, "a failed poll does not erase the resolver verdict")
+    VApplyStartupReadiness(ordered, {})
+    VApplyStartupReadiness(ordered, invalid)
+    malformed = {}
+    malformed["0000000000000003"] = {status: "unknown-value"}
+    VApplyStartupReadiness(ordered, malformed)
+    expect(VAutomaticSourceIndex(ordered, attempts) = -1, "malformed and partial snapshots cannot revive a known bad source")
+    expect(VStartupStatus(ordered[0]) = "ready", "a partial snapshot retains known working sources")
+    expect(VAutomaticSourceIndex([{}, {url: ""}], {}) = -1, "invalid URLs cannot be chosen automatically")
+    stable = VStartupQualityStreams([
+        {id: "first", name: "Velvet 1080p", url: "https://backend/stream/0000000000000011", behaviorHints: {filename: "Movie.1080p.mkv", velvetSourceReadiness: {status: "ready"}}},
+        {id: "second", name: "Velvet 1080p", url: "https://backend/stream/0000000000000012", behaviorHints: {velvetSourceReadiness: {status: "ready"}}}
+    ], "1080p")
+    expect(stable[0].id = "first" and stable[1].id = "second", "equal readiness and quality preserve backend ranking")
+    changed = {}
+    changed["0000000000000011"] = {status: "unavailable"}
+    VApplyStartupReadiness(stable, changed)
+    expect(VAutomaticSourceIndex(stable, {}) = 1, "a newer unavailable verdict overrides a ready hint")
+    expect(VGet(VGet(stable[0], "behaviorHints"), "filename") = "Movie.1080p.mkv", "refresh preserves release metadata")
+    expect(VStartupSnapshotIds([stable[0], stable[0], stable[1]], {}).Count() = 2, "batched readiness requests contain unique IDs")
     update = {}
     update["0000000000000003"] = {status: "ready"}
     VApplyStartupReadiness(ordered, update)

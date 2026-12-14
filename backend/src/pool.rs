@@ -22,7 +22,7 @@ use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore};
 use crate::config::Provider;
 use crate::nntp::{ArticleBody, NntpConn};
 
-/// Shared byte budget for a repair job, including every provider retry. A BODY
+/// Shared byte budget for bounded article fetches, including every provider retry. A BODY
 /// reserves its maximum possible wire payload first. Complete reads refund the
 /// unused reservation; interrupted attempts retain it conservatively.
 pub struct FetchBudget {
@@ -575,6 +575,12 @@ pub enum DecodedFetch {
 impl Pool {
     pub fn new(providers: &[Provider]) -> Arc<Pool> {
         Self::new_verified(providers, false)
+    }
+
+    /// Serve the already-verified decoded article directly on normal reads.
+    /// Only legacy callers accept unchecked yEnc bodies.
+    pub fn verifies_articles(&self) -> bool {
+        self.strict
     }
 
     pub fn new_verified(providers: &[Provider], strict: bool) -> Arc<Pool> {

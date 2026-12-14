@@ -1,3 +1,4 @@
+import VelvetCore
 import Foundation
 import Combine
 import UIKit
@@ -355,11 +356,13 @@ final class PlayerViewModel: ObservableObject {
     // One deadline owns both startup and mid-playback recovery; no stacked
     // reconnects to the same stalled release before trying another candidate.
     private var failoverWatchdog = StreamFailoverWatchdog()
+    private var startupSnapshotAt: Int64?
     private var mediaGeneration: UInt64 = 0
     private var monotonicMs: Int64 { Int64(ProcessInfo.processInfo.systemUptime * 1_000) }
-    private func resetStallDeadline() {
+    private func resetStallDeadline(automaticWithFallback: Bool = false) {
         failoverWatchdog.reset(nowMs: monotonicMs, generation: mediaGeneration,
-            positionMs: engine.positionMs, durationMs: engine.durationMs, established: sourceEstablished)
+            positionMs: engine.positionMs, durationMs: engine.durationMs, established: sourceEstablished,
+            automaticWithFallback: automaticWithFallback)
     }
 
     // MARK: - Init
@@ -543,7 +546,7 @@ final class PlayerViewModel: ObservableObject {
                   currentEpisodeMeta?.covers(season: season, episode: episode) == true else { return nil }
         }
         if row.positionMs < Self.resumeMinMs { return nil }
-        if row.durationMs > 0 && row.positionMs >= row.durationMs * 95 / 100 { return nil }
+        if velvet_completed(row.positionMs, row.durationMs) { return nil }
         return PendingSeek(positionMs: row.positionMs, guardNearEnd: true)
     }
 
@@ -568,15 +571,13 @@ final class PlayerViewModel: ObservableObject {
                 filenameOrTitle: stream.title, requestedSeason: season,
                 requestedEpisode: episode, seasonEpisodes: eps)
         }
-        let ranked = complete.enumerated()
-            .sorted { lhs, rhs in
-                let l = verdicts[lhs.element.url]?.sortRank == 2 ? 1 : 0
-                let r = verdicts[rhs.element.url]?.sortRank == 2 ? 1 : 0
-                if l != r { return l < r }
-                return lhs.offset < rhs.offset // stable, like StreamClient.sortStreams
-            }
-            .map(\.element)
-        return (ranked, verdicts)
+        // Keep the existing quality order within both partitions.
+        var preferred: [StreamOption] = [], mismatches: [StreamOption] = []
+        for stream in complete {
+            if case .mismatch = verdicts[stream.url] { mismatches.append(stream) }
+            else { preferred.append(stream) }
+        }
+        return (preferred + mismatches, verdicts)
     }
 
     private func isMismatch(_ stream: StreamOption) -> Bool {
@@ -608,6 +609,8 @@ final class PlayerViewModel: ObservableObject {
             return
         }
         let prepared = await streamRepo.refreshStartupReadiness(found, waitForReady: true)
+        guard !tornDown, !Task.isCancelled, curSeason == season, curEpisode == episode else { return }
+        startupSnapshotAt = monotonicMs
         let sorted = streamRepo.sortStreams(prepared, preferredQuality: settings.preferredQuality)
         let (ranked, verdicts) = await applyEpisodeVerdicts(sorted, season: season, episode: episode)
         guard !tornDown, !Task.isCancelled, curSeason == season, curEpisode == episode else { return }
@@ -621,34 +624,17 @@ final class PlayerViewModel: ObservableObject {
     private func playBest(from candidates: [StreamOption], remainder: [StreamOption] = []) {
         let usable = candidates.filter { !failedStreamUrls.contains($0.url) && !isBlocked($0)
             && $0.startupReadiness?.status != "unavailable" }
-        // Never auto-pick a release whose filename carries the WRONG episode's
-        // title while any confirmed/unknown candidate exists. autoPick re-sorts
-        // by quality (ordering alone can't demote a mismatch), so the MISMATCH
-        // pool is filtered OUT of autoPick's input here. Mismatches stay in the
-        // failover queue below — a wrong-titled file that plays still beats an
-        // error screen — and this keeps bingeGroup continuity off the off-by-one
-        // release chain (autoPick only ever sees the safe pool).
+        // Direct and prefetched episodes both arrive in readiness/quality order.
+        // Filtering preserves that order. Keep mismatches only as a last resort.
         let safe = usable.filter { !isMismatch($0) }
-        let pool = streamRepo.sortStreams(safe.isEmpty ? usable : safe, preferredQuality: settings.preferredQuality)
-        // Sticky release group (owner rule): a MANUAL pick in the stream picker
-        // pinned this show to that release group. Honor the pin within the best
-        // verified resolution so continuity never chooses a dead or lower-quality
-        // release over a working one. `pool` is best-first. No match (episode missing
-        // from the group, or its releases all failed) → fall through
-        // SILENTLY to the session-continuity autoPick and best-quality: quality
-        // beats loyalty for an episode the group can't serve, and the failover
-        // below keeps walking the sorted list either way.
+        let pool = safe.isEmpty ? usable : safe
         let stickyPick: StreamOption? = {
             guard isShow, let id = imdbId,
                   let group = settings.stickyReleaseGroup(imdbId: id) else { return nil }
-            let bestRank = pool.first?.startupReadiness?.rank ?? 1
-            return pool.first { $0.bingeGroup == group && $0.quality == pool.first?.quality
-                && ($0.startupReadiness?.rank ?? 1) == bestRank }
+            let match = streamRepo.pickRanked(pool, previousBingeGroup: group)
+            return match?.bingeGroup == group ? match : nil
         }()
-        guard let pick = stickyPick
-            ?? streamRepo.autoPick(pool, preferredQuality: settings.preferredQuality,
-                                   previousBingeGroup: lastBingeGroup)
-            ?? pool.first else {
+        guard let pick = stickyPick ?? streamRepo.pickRanked(pool, previousBingeGroup: lastBingeGroup) else {
             #if os(tvOS)
             if !hasBlockedReleases, !allResolvedStreams.isEmpty,
                allResolvedStreams.allSatisfy({ !TVVideoCompatibility.connectedDisplay.supports(title: $0.title) }) {
@@ -723,7 +709,13 @@ final class PlayerViewModel: ObservableObject {
         errorMessage = nil
         canChooseStream = false
         currentStreamUrl = stream.url
-        resetStallDeadline()
+        let canMoveOn = automatic && shouldStart && !receivingTransfer && !sourceEstablished
+            && fallbackStreams.contains { alternative in
+                alternative.url != stream.url && !failedStreamUrls.contains(alternative.url)
+                    && alternative.startupReadiness?.status != "unavailable"
+                    && !isMismatch(alternative) && !isBlocked(alternative)
+            }
+        resetStallDeadline(automaticWithFallback: canMoveOn)
         isBuffering = true
         subtitleAvailable = false
         subtitleLabel = nil
@@ -825,7 +817,7 @@ final class PlayerViewModel: ObservableObject {
         let dur = engine.durationMs
         guard dur > 0, engine.isPlayingNow else { return }
         pendingSeek = nil
-        if seek.guardNearEnd && seek.positionMs >= dur * 95 / 100 { return }
+        if seek.guardNearEnd && velvet_completed(seek.positionMs, dur) { return }
         engine.seek(toMs: max(seek.positionMs, 0), durationMs: dur)
         telemetry.seekDispatched()
         positionMs = max(seek.positionMs, 0)
@@ -909,11 +901,11 @@ final class PlayerViewModel: ObservableObject {
     /// The error screen appears only once the fallback list is exhausted or the
     /// established-playback recovery burst is exhausted. Unstarted candidates
     /// do not consume that budget; each distinct URL is tried at most once.
-    private func handlePlayerError(allowInPlaceRetry: Bool = true) {
+    private func handlePlayerError(allowInPlaceRetry: Bool = true, silentStartup: Bool = false) {
         guard !tornDown, !queueTransitionStarted, !hostStopped,
               !handoffHoldsPlayback, !handoffProgressSuspended else { return }
         #if os(tvOS)
-        if !swapping, !sourceEstablished, let stream = currentStream, engine.usesAppleVideoPipeline {
+        if !silentStartup, !swapping, !sourceEstablished, let stream = currentStream, engine.usesAppleVideoPipeline {
             if !engine.isUsingDirectPlayer {
                 // Even a file named .mp4 can actually be a Matroska remux.
                 retrySameSource(stream, using: .direct)
@@ -988,15 +980,32 @@ final class PlayerViewModel: ObservableObject {
             let retryID = UUID()
             sameSourceRetryID = retryID
             let candidates = fallbackStreams
+            let atStartup = !sourceEstablished
+            let recent = startupSnapshotAt.map { monotonicMs - $0 < 5_000 } ?? false
+            let useSnapshot = atStartup && recent && candidates.contains {
+                $0.startupReadiness?.status == "ready" && !isMismatch($0)
+            }
             sameSourceRetryTask = Task { [weak self] in
                 guard let self else { return }
-                let refreshed = await self.streamRepo.refreshStartupReadiness(candidates, waitForReady: false)
+                let refreshed: [StreamOption]
+                if useSnapshot { refreshed = candidates }
+                else if atStartup { refreshed = await self.streamRepo.quickStartupReadiness(candidates) }
+                else { refreshed = await self.streamRepo.refreshStartupReadiness(candidates, waitForReady: false) }
                 guard self.sameSourceRetryID == retryID else { return }
                 self.sameSourceRetryTask = nil
                 self.sameSourceRetryID = nil
                 guard !Task.isCancelled, !self.tornDown, self.mediaGeneration == generation,
                       !self.hostStopped, !self.queueTransitionStarted, !self.handoffHoldsPlayback,
                       !self.handoffProgressSuspended else { return }
+                if atStartup && !useSnapshot {
+                    self.startupSnapshotAt = self.monotonicMs
+                    let hints = Dictionary(refreshed.map { ($0.url, $0.startupReadiness) }, uniquingKeysWith: { first, _ in first })
+                    for index in self.allResolvedStreams.indices {
+                        if let hint = hints[self.allResolvedStreams[index].url] {
+                            self.allResolvedStreams[index].startupReadiness = hint
+                        }
+                    }
+                }
                 let sorted = self.streamRepo.sortStreams(refreshed, preferredQuality: self.settings.preferredQuality)
                 let safe = sorted.filter { !self.isMismatch($0) }
                 self.fallbackStreams = (safe + sorted.filter { self.isMismatch($0) }).filter {
@@ -1163,7 +1172,7 @@ final class PlayerViewModel: ObservableObject {
         telemetry.seekDispatched()
         // Seeking out of the credits zone: let the episode end "again" later,
         // and drop a stale EndChoice card.
-        if let dur, clamped < dur * 95 / 100 {
+        if let dur, !velvet_completed(clamped, dur) {
             endedHandled = false
             if case .endChoice = upNext { upNext = .hidden }
         }
@@ -1260,8 +1269,11 @@ final class PlayerViewModel: ObservableObject {
     }
 
     func sendToTv(_ receiver: TVHandoffReceiver) {
-        guard handoffInProgress, let client = handoffClient, !tornDown,
-              let stream = currentStream else { return }
+        guard handoffInProgress else { return }
+        guard let client = handoffClient, !tornDown, let stream = currentStream else {
+            cancelTvHandoff()
+            return
+        }
         // ENDED can advance episode identity before async resolution replaces
         // the old media. A picker opened for that old episode must not combine
         // its stream/position with the new episode's metadata.
@@ -1405,7 +1417,7 @@ final class PlayerViewModel: ObservableObject {
             if lastKnownPositionMs > 1_000 {
                 pendingSeek = PendingSeek(positionMs: lastKnownPositionMs, guardNearEnd: false)
             }
-            play(stream: stream)
+            play(stream: stream, automatic: false)
         } else {
             load()
         }
@@ -1814,7 +1826,7 @@ final class PlayerViewModel: ObservableObject {
             eligible: !tornDown && !hostStopped && !swapping && !queueTransitionStarted
                 && !endedHandled && !sessionFinished && engine.stateNow != .ended
         ) {
-            handlePlayerError()
+            handlePlayerError(silentStartup: failoverWatchdog.fastStartup)
             return 0
         }
         maybeTriggerUpNext(pos: pos, dur: dur)
@@ -1854,7 +1866,7 @@ final class PlayerViewModel: ObservableObject {
         guard queuePlayback == nil, !handoffProgressSuspended, !receivingTransfer else { return }
         guard details != nil else { return }
         guard positionMs >= 5_000 else { return }
-        if durationMs > 0 && positionMs >= durationMs * 95 / 100 {
+        if velvet_completed(positionMs, durationMs) {
             if target.type == .show {
                 // An episode swap can advance the live identity while this save
                 // was pending. Acting on the stale snapshot would mark the old
@@ -2141,6 +2153,9 @@ final class PlayerViewModel: ObservableObject {
             return
         }
         if endedHandled { return }
+        // A picker belongs to this episode. Invalidate it before loading a
+        // successor, even if the old player clears its current stream first.
+        if handoffInProgress { cancelTvHandoff() }
         endedHandled = true
         if let queuePlayback {
             if queueAutoAdvanceSuspended, let next = queuePlayback.next {
@@ -2273,6 +2288,7 @@ final class PlayerViewModel: ObservableObject {
             episodeVerdicts = pre.verdicts
             let refreshed = await streamRepo.refreshStartupReadiness(pre.all, waitForReady: true)
             guard !tornDown, !Task.isCancelled, curSeason == ep.season, curEpisode == ep.number else { return }
+            startupSnapshotAt = monotonicMs
             allResolvedStreams = streamRepo.sortStreams(refreshed, preferredQuality: settings.preferredQuality)
             streams = allResolvedStreams.filter { !isBlocked($0) }
             playBest(from: streams)

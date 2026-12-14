@@ -47,7 +47,6 @@ import androidx.tv.material3.Text
 import tv.velvet.ui.theme.VelvetColors
 import tv.velvet.BuildConfig
 import tv.velvet.data.streams.ExactRecoveryState
-import tv.velvet.data.streams.ExactRepairState
 import java.util.Locale
 
 internal enum class PlaybackOption { AUDIO, SUBTITLES, BLOCK, RESET, RECOVERY }
@@ -132,7 +131,7 @@ internal fun PlaybackOptionsSheet(
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Text("Stream recovery", style = MaterialTheme.typography.titleSmall, color = VelvetColors.TextSecondary)
-                    Text(recoveryDiagnosticText(state.recoveryDiagnostics, state.repairDiagnostics),
+                    Text(recoveryDiagnosticText(state.recoveryDiagnostics),
                         style = MaterialTheme.typography.bodySmall, color = VelvetColors.TextTertiary)
                 }
             }
@@ -184,27 +183,18 @@ internal fun PlaybackOptionRow(
 }
 
 /** Only fixed labels and numerical measurements are displayed, never upstream errors or URLs. */
-internal fun recoveryDiagnosticText(state: ExactRecoveryState?, repair: ExactRepairState? = null): String {
+internal fun recoveryDiagnosticText(state: ExactRecoveryState?): String {
     if (state == null) return "Waiting for recovery status from the backend."
-    if (!state.enabled) return "Exact recovery is disabled on this backend."
+    if (!state.enabled) return "Read-ahead is disabled on this backend."
+    val seconds = state.verifiedAheadSeconds?.takeIf { it.isFinite() && it >= 0.0 }
     val status = when (state.status) {
-        "ready", "healthy", "verified" -> "Ahead verified"
-        "repairing", "recovering" -> "Repairing ahead"
+        "ready", "healthy", "verified" -> if (seconds != null) "Ahead verified" else "Monitoring"
         "verifying", "prefetching", "warming", "checking" -> "Checking ahead"
         "failed", "unavailable", "exhausted" -> "Recovery unavailable"
         "paused", "stopped" -> "Paused"
         else -> "Monitoring"
     }
-    val verified = state.verifiedAheadSeconds?.takeIf { it.isFinite() && it >= 0.0 }
-        ?.let { String.format(Locale.US, "%.1f s verified ahead", it) }
-        ?: "Verified time unavailable until the media index is ready"
-    val repairLine = when (repair?.phase) {
-        "ready" -> "PAR2 repair verified"
-        "failed" -> "PAR2 repair unavailable"
-        "repairing", "downloading" -> "PAR2 recovery in progress"
-        else -> null
-    }
-    val downloaded = repair?.chargedDownloadBytes?.takeIf { it > 0 }
-        ?.let { String.format(Locale.US, "Repair budget used: %.1f MiB", it / (1024.0 * 1024.0)) }
-    return listOfNotNull(status, verified, repairLine, downloaded).joinToString("\n")
+    val verified = seconds?.let { String.format(Locale.US, "%.1f s verified ahead", it) }
+        ?: "Verified time unavailable."
+    return "$status\n$verified"
 }

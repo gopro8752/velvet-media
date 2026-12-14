@@ -52,18 +52,39 @@ function VAutomaticSourceIndex(streams as object, attempted as object) as intege
     for each status in ["ready", "unverified"]
         for index = 0 to streams.Count() - 1
             stream = streams[index]
-            if VStartupStatus(stream) = status and not attempted.DoesExist(VStr(VGet(stream, "url"))) then return index
+            url = VStr(VGet(stream, "url"))
+            if url <> "" and VStartupStatus(stream) = status and not attempted.DoesExist(url) then return index
         end for
     end for
     return -1
 end function
 
-sub VApplyStartupReadiness(streams as object, readiness as object)
+' Reading a new snapshot must not discard the resolver's last known result.
+' A timed-out or partial poll cannot turn a bad source back into a candidate.
+function VStartupSnapshotIds(streams as object, attempted as object) as object
+    ids = []
+    seen = {}
     for each stream in streams
-        status = readiness.Lookup(VStreamId(VStr(VGet(stream, "url"))))
-        if status <> invalid
-            if VGet(stream, "behaviorHints") = invalid then stream.behaviorHints = {}
-            stream.behaviorHints.velvetSourceReadiness = status
+        url = VStr(VGet(stream, "url"))
+        sid = VStreamId(url)
+        if sid <> "" and not seen.DoesExist(sid) and not attempted.DoesExist(url)
+            seen[sid] = true
+            ids.Push(sid)
+        end if
+    end for
+    return ids
+end function
+
+sub VApplyStartupReadiness(streams as object, readiness as dynamic)
+    if Type(readiness) <> "roAssociativeArray" then return
+    for each stream in streams
+        snapshot = readiness.Lookup(VStreamId(VStr(VGet(stream, "url"))))
+        status = VStr(VGet(snapshot, "status"))
+        if status = "ready" or status = "unverified" or status = "unavailable"
+            hints = VGet(stream, "behaviorHints")
+            if Type(hints) <> "roAssociativeArray" then hints = {}
+            hints.velvetSourceReadiness = snapshot
+            stream.behaviorHints = hints
         end if
     end for
 end sub

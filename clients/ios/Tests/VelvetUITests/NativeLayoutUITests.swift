@@ -3,6 +3,7 @@ import UIKit
 
 /// Run against a dedicated simulator. These tests deliberately have no stream
 /// sources and cannot contact the household backend or sync viewing history.
+/// Start clients/tvos/scripts/ui-fixture.py for the synthetic show and its episodes.
 @MainActor
 final class NativeLayoutUITests: XCTestCase {
     private let app = XCUIApplication()
@@ -53,10 +54,10 @@ final class NativeLayoutUITests: XCTestCase {
         assertNativeWindow(landscape: true)
         assertWithinWindow(search)
         search.tap()
-        search.typeText("iCarly\n")
+        search.typeText("Velvet Test Series\n")
 
-        let result = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", "iCarly")).firstMatch
-        XCTAssertTrue(result.waitForExistence(timeout: 60), "Public TMDB search must return the iCarly fixture.")
+        let result = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", "Velvet Test Series")).firstMatch
+        XCTAssertTrue(result.waitForExistence(timeout: 60), "Loopback search must return the Velvet Test Series fixture.")
         XCTAssertTrue(result.isHittable)
         assertWithinWindow(result)
         // Three giant posters on a native landscape iPad would fail this check.
@@ -93,9 +94,9 @@ final class NativeLayoutUITests: XCTestCase {
 
     func testIPadDetailsSheetFitsNarrowerPresentationInBothOrientations() throws {
         try requireIPad()
-        launch("velvet://details/show/5371")
+        launch("velvet://details/show/999002")
         let play = detailsPlayButton
-        XCTAssertTrue(play.waitForExistence(timeout: 60), "Public TMDB details must load the iCarly fixture.")
+        XCTAssertTrue(play.waitForExistence(timeout: 60), "Loopback details must load the Velvet Test Series fixture.")
         assertNativeWindow(landscape: false)
         assertWithinWindow(play)
         assertWithinWindow(hittableButton(named: "My List"))
@@ -118,7 +119,7 @@ final class NativeLayoutUITests: XCTestCase {
         for scenario in cases {
             app.terminate()
             XCUIDevice.shared.orientation = scenario.start
-            launch("velvet://play/show/5371?s=1&e=7")
+            launch("velvet://play/show/999002?s=1&e=2")
             assertNativeWindow(landscape: playerFollowsWindow ? scenario.start.isLandscape : true)
             let close = waitForPlayerClose()
             assertWithinWindow(close)
@@ -149,7 +150,7 @@ final class NativeLayoutUITests: XCTestCase {
         capture("iPhone Home — physical landscape remains portrait")
 
         app.terminate()
-        launch("velvet://play/show/5371?s=1&e=7")
+        launch("velvet://play/show/999002?s=1&e=2")
         assertNativeWindow(landscape: true)
         let close = waitForPlayerClose()
         capture("iPhone Player — landscape")
@@ -162,7 +163,7 @@ final class NativeLayoutUITests: XCTestCase {
     private func launch(_ deepLink: String) {
         app.launchArguments = [
             "-VelvetDeepLink", deepLink,
-            "-sync_url", "http://127.0.0.1:1",
+            "-sync_url", "http://127.0.0.1:18886",
             "-sync_enabled", "NO",
             "-sync_token", "",
             // SettingsStore expects Data here; an empty argument-domain string

@@ -6,6 +6,9 @@ options:
   createIntermediateGroups: true
 settings:
   base:
+    SWIFT_INCLUDE_PATHS: '$(inherited) "$(SRCROOT)/../../backend/core/ffi/include"'
+    # Xcode 27 emits a strong Swift WebKit overlay dependency, absent on iOS 18.
+    OTHER_SWIFT_FLAGS: "$(inherited) -Xfrontend -disable-autolink-library -Xfrontend swiftWebKit"
     CODE_SIGNING_ALLOWED: NO
     CODE_SIGNING_REQUIRED: NO
     CODE_SIGN_IDENTITY: ""
@@ -21,6 +24,12 @@ targets:
       testTargets:
         - VelvetUITests
         - VelvetTests
+    preBuildScripts:
+      - name: Build Velvet Core
+        script: '"$SRCROOT/../../backend/core/build-apple.sh"'
+        basedOnDependencyAnalysis: false
+        outputFiles:
+          - $(DERIVED_FILE_DIR)/libvelvet_ffi.a
     sources:
       - Velvet
     dependencies:
@@ -59,6 +68,7 @@ targets:
         UIViewControllerBasedStatusBarAppearance: true
     settings:
       base:
+        OTHER_LDFLAGS: '$(inherited) "$(DERIVED_FILE_DIR)/libvelvet_ffi.a"'
         PRODUCT_BUNDLE_IDENTIFIER: tv.velvet.ios
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.10"
@@ -66,6 +76,7 @@ targets:
         MARKETING_VERSION: 1.10.2
         INFOPLIST_KEY_UIUserInterfaceStyle: Dark
         ENABLE_USER_SCRIPT_SANDBOXING: false
+        SWIFT_OBJC_BRIDGING_HEADER: Compat/VelvetWebKit.h
   VelvetUITests:
     type: bundle.ui-testing
     platform: iOS

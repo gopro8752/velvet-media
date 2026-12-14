@@ -25,15 +25,9 @@ class ExactRecoveryTest {
 
     @Test fun missingTimingIndexDoesNotInventVerifiedSeconds() {
         val health = json.decodeFromString(StreamHealth.serializer(),
-            """{"exactRecovery":{"enabled":true,"status":"repairing","indexStatus":"building","holdFallback":true,"updatedAgoSeconds":1.2,"lookaheadTargetSeconds":90},"repair":{"privateDetail":"must not enter UI"}}""")
+            """{"exactRecovery":{"enabled":true,"status":"checking","indexStatus":"building","holdFallback":true,"updatedAgoSeconds":1.2,"lookaheadTargetSeconds":90}}""")
         assertTrue(health.exactRecovery!!.shouldHoldProactiveFallback())
         assertNull(health.exactRecovery!!.verifiedAheadSeconds)
-    }
-
-    @Test fun repairMetricsDecodeWithoutCarryingUpstreamErrorDetail() {
-        val health = json.decodeFromString(StreamHealth.serializer(),
-            """{"repair":{"phase":"ready","charged_download_bytes":1048576,"detail":"private provider value","reserved_bytes":2097152}}""")
-        assertEquals(ExactRepairState("ready", 1048576), health.repair)
     }
 
     @Test fun playbackContractCarriesGenerationAndExplicitStop() {

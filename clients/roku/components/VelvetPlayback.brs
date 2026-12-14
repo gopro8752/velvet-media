@@ -474,18 +474,15 @@ sub beginStartupSelection(initial as boolean)
     m.startupSelectionSequence += 1
     budget = 2000
     if initial then budget = 3500
-    ids = []
-    seen = {}
-    for each stream in m.streams
-        ' Old ready/unavailable hints cannot survive a new snapshot failure.
-        hints = VGet(stream, "behaviorHints", {})
-        hints.Delete("velvetSourceReadiness")
-        sid = VStreamId(VStr(VGet(stream, "url")))
-        if sid <> "" and not seen.DoesExist(sid) and not m.attemptedSources.DoesExist(VStr(VGet(stream, "url")))
-            seen[sid] = true
-            ids.Push(sid)
+    ' Initial resolver results have just been ranked and checked by the server.
+    ' Retry and failover still refresh readiness before picking a replacement.
+    if initial and m.streams.Count() > 0
+        if VStartupStatus(m.streams[0]) = "ready"
+            finishStartupSelection()
+            return
         end if
-    end for
+    end if
+    ids = VStartupSnapshotIds(m.streams, m.attemptedSources)
     m.startupSelection = {id: m.startupSelectionSequence, deadline: VNowMs() + budget, ids: ids, offset: 0, pending: 0, nextAt: 0, legacy: false}
     m.playing = false
     m.playResolving = true

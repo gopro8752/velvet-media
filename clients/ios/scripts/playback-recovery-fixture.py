@@ -85,7 +85,7 @@ class Handler(BaseHTTPRequestHandler):
         if size:
             self.rfile.read(size)
         path = urlsplit(self.path).path
-        if re.fullmatch(r"/stream/(hang|dead|b|c)/prepare", path):
+        if re.fullmatch(r"/stream/(hang|dead|slow|b|c)/prepare", path):
             self.respond(200, b'{"status":"idle"}')
         else:
             self.respond(404)
@@ -101,13 +101,13 @@ class Handler(BaseHTTPRequestHandler):
                 events = [e.copy() for e in EVENTS if e["case"] == case]
             self.respond(200, json.dumps({"events": events}).encode())
             return
-        status_match = re.fullmatch(r"/stream/(hang|dead|b|c)/health", parsed.path)
+        status_match = re.fullmatch(r"/stream/(hang|dead|slow|b|c)/health", parsed.path)
         if status_match:
             # No fabricated ready alternate: the startup watchdog/fallback queue
             # must make progress even when the source offers no recovery endpoint.
             self.respond(200, b'{"status":"unverified","recovery":{"status":"idle"}}')
             return
-        match = re.fullmatch(r"/stream/(hang|dead|b|c)", parsed.path)
+        match = re.fullmatch(r"/stream/(hang|dead|slow|b|c)", parsed.path)
         if not match:
             self.respond(404)
             return
@@ -116,6 +116,8 @@ class Handler(BaseHTTPRequestHandler):
             EVENTS.append({"case": case, "source": source, "at": time.time(), "method": self.command,
                            "range": self.headers.get("Range", "")[:100]})
             del EVENTS[:-2048]
+        if source == "slow" and self.command == "GET" and (not self.headers.get("Range") or self.headers["Range"].startswith("bytes=0-")):
+            time.sleep(2.6)
         if source == "dead":
             self.respond(503, b"Fixture source unavailable", "text/plain")
             return

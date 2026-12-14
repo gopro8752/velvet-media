@@ -6,6 +6,10 @@ FROM rust:slim-bookworm AS builder
 WORKDIR /build
 # Cache the dependency build separately from source changes.
 COPY Cargo.toml Cargo.lock LICENSE ./
+COPY core/Cargo.toml ./core/
+COPY core/src ./core/src
+COPY core/ffi/Cargo.toml ./core/ffi/
+COPY core/ffi/src ./core/ffi/src
 RUN mkdir src && echo 'fn main() {}' > src/main.rs && cargo build --locked --release && rm -rf src
 COPY src ./src
 COPY admin ./admin
@@ -15,7 +19,7 @@ RUN touch src/main.rs && cargo build --locked --release
 FROM debian:bookworm-slim AS base
 # ffmpeg + fpcalc (libchromaprint-tools) power the skip-intro worker.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ffmpeg libchromaprint-tools ca-certificates par2 \
+ && apt-get install -y --no-install-recommends ffmpeg libchromaprint-tools ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /build/target/release/velvet-backend /usr/local/bin/velvet-backend
 COPY LICENSE THIRD_PARTY_NOTICES.md /usr/share/doc/velvet-backend/

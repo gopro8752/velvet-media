@@ -6,7 +6,33 @@ plugins {
     alias(libs.plugins.ksp)
 }
 
+val core = rootProject.file("../../backend/core")
+val coreAbis = providers.gradleProperty("velvetAbis").orElse("arm64-v8a,armeabi-v7a,x86_64")
+val jniDir = layout.buildDirectory.dir("generated/velvet/jniLibs")
+val hostDir = layout.buildDirectory.dir("generated/velvet/host")
+val coreSources = fileTree(core) { exclude("target/**") }
+val buildVelvet = tasks.register<Exec>("buildVelvet") {
+    inputs.files(coreSources)
+    inputs.property("abis", coreAbis)
+    outputs.dir(jniDir)
+    val ndk = androidComponents.sdkComponents.sdkDirectory.map { it.dir("ndk/28.2.13676358") }
+    commandLine("bash", core.resolve("build-android.sh"), jniDir.get().asFile, coreAbis.get(), ndk.get().asFile)
+}
+val buildHostVelvet = tasks.register<Exec>("buildHostVelvet") {
+    inputs.files(coreSources)
+    inputs.property("host", System.getProperty("os.arch") + System.getProperty("os.name"))
+    outputs.dir(hostDir)
+    environment("JAVA_HOME", System.getProperty("java.home"))
+    commandLine("bash", core.resolve("build-android.sh"), hostDir.get().asFile, "host")
+}
+tasks.withType<Test>().configureEach {
+    dependsOn(buildHostVelvet)
+    systemProperty("java.library.path", hostDir.get().asFile)
+}
+tasks.named("preBuild") { dependsOn(buildVelvet) }
+
 android {
+    sourceSets.getByName("main").jniLibs.srcDir(jniDir.get().asFile)
     namespace = "tv.velvet"
     compileSdk = 37
     compileSdkMinor = 2
@@ -15,8 +41,8 @@ android {
         applicationId = "tv.velvet"
         minSdk = 26
         targetSdk = 35
-        versionCode = 41
-        versionName = "1.14.1"
+        versionCode = 42
+        versionName = "1.14.2"
         // Recovery is production functionality; the flavor only isolates install identity.
         buildConfigField("boolean", "EXACT_RECOVERY", "true")
     }
@@ -40,7 +66,7 @@ android {
         abi {
             isEnable = true
             reset()
-            include(*providers.gradleProperty("velvetAbis").orElse("arm64-v8a,armeabi-v7a,x86_64")
+            include(*coreAbis
                 .get().split(",").map(String::trim).toTypedArray())
         }
     }

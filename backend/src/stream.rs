@@ -15,6 +15,10 @@ use axum::Json;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
+#[path = "stream_registry.rs"]
+mod registry;
+use registry::Registry;
+
 use crate::archive::{self, Extent};
 use crate::pool::Pool;
 use crate::stream_errors::StreamError;
@@ -24,9 +28,8 @@ use crate::recovery_metrics::{valid_session, Recorder, RecoveryEvent};
 // sections (never across an `.await`), which keeps the async handlers `Send` and
 // avoids tokio-mutex's higher-ranked-lifetime friction with axum.
 
-/// Packet-indexed ahead buffer. Limits apply to one probe, independently of the
-/// repair engine's disk/job limits. Seconds are reported only from actual packet
-/// timestamps whose bytes are still resident in the verified segment cache.
+/// Packet-indexed ahead buffer. Verified seconds require packet timestamps
+/// whose original, checksummed bytes are still resident in memory.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct BufferConfig {
@@ -35,6 +38,9 @@ pub struct BufferConfig {
     pub max_probe_bytes: u64,
     pub max_probe_seconds: u64,
     pub max_memory_bytes: usize,
+    /// Retained idle layout allocations, separate from decoded bytes.
+    pub max_metadata_bytes: usize,
+    pub max_resident_streams: usize,
     pub heartbeat_timeout_seconds: u64,
     pub ffprobe_binary: String,
 }
@@ -46,6 +52,8 @@ impl Default for BufferConfig {
             max_probe_bytes: 256 * 1024 * 1024,
             max_probe_seconds: 40,
             max_memory_bytes: 256 * 1024 * 1024,
+            max_metadata_bytes: 128 * 1024 * 1024,
+            max_resident_streams: 4096,
             heartbeat_timeout_seconds: 15,
             ffprobe_binary: "ffprobe".into(),
         }
@@ -89,7 +97,6 @@ struct VerifiedWindow {
     from: f64,
     through: f64,
     segments: Vec<String>,
-    repaired_files: Vec<String>,
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -104,13 +111,12 @@ struct ExactRecoveryHealth {
 }
 impl StreamState {
     fn buffer_health(&self, entry: &StreamEntry) -> ExactRecoveryHealth {
-        self.buffer_health_for(entry, None, &std::collections::HashSet::new())
+        self.buffer_health_for(entry, None)
     }
     fn buffer_health_for(
         &self,
         entry: &StreamEntry,
         session: Option<&str>,
-        verified_files: &std::collections::HashSet<String>,
     ) -> ExactRecoveryHealth {
         let buffer = entry.buffer.lock().unwrap();
         let active = buffer.sessions.get(&buffer.current_session).filter(|p| {
@@ -127,19 +133,15 @@ impl StreamState {
             if !window
                 .segments
                 .iter()
-                .all(|id| self.cache.get(id).is_some())
-                || !window
-                    .repaired_files
-                    .iter()
-                    .all(|id| verified_files.contains(id))
+                .all(|id| self.cache.contains(id, true))
             {
                 return None;
             }
             Some((window.through - position).max(0.0))
         });
         ExactRecoveryHealth {
-            enabled: self.repair_enabled,
-            status: if !self.repair_enabled {
+            enabled: self.buffer_config.enabled,
+            status: if !self.buffer_config.enabled {
                 "disabled"
             } else if seconds.is_some() {
                 "verified"
@@ -154,8 +156,7 @@ impl StreamState {
             } else {
                 buffer.index_status
             },
-            // Readers wait for exact repair on the original resource. A real
-            // read failure remains actionable; no indefinite client failover hold.
+            // Never hold up a compatible alternate on a failed read.
             hold_fallback: false,
             lookahead_target_seconds: self.buffer_config.lookahead_seconds,
             updated_ago_seconds: buffer.updated.map(|at| at.elapsed().as_secs_f64()),
@@ -179,19 +180,16 @@ impl StreamState {
             return Err(StatusCode::GONE);
         }
         let entry = self.lookup(sid).ok_or(StatusCode::NOT_FOUND)?;
-        if !self.repair_enabled || !self.buffer_config.enabled {
+        if !request.stopped {
+            self.protect_viewer(sid);
+        }
+        if !self.buffer_config.enabled {
             return Ok(());
         }
         if !request.stopped {
             self.record_session(sid, &request.session_id);
         }
         let _lifecycle = entry.playback_lock.lock().await;
-        if !request.stopped {
-            let manifest = entry.manifest.lock().unwrap().clone();
-            if let Some(manifest) = manifest {
-                let _ = self.repair.register(sid, manifest).await;
-            }
-        }
         let mut cancel = false;
         let spawn = {
             let mut buffer = entry.buffer.lock().unwrap();
@@ -252,20 +250,16 @@ impl StreamState {
                     buffer.revision += 1;
                 }
                 let running = buffer.task.as_ref().is_some_and(|t| !t.is_finished());
-                let throttled = buffer.last_attempt.is_some_and(|at| {
-                    at.elapsed().as_secs() < if request.playing { 8 } else { 30 }
-                });
-                let sufficient = buffer.verified.as_ref().is_some_and(|window| {
-                    window.from <= request.position_ms as f64 / 1000.0 + 0.002
-                        && window.through
-                            > request.position_ms as f64 / 1000.0
-                                + self.buffer_config.lookahead_seconds as f64 * 0.7
-                        && window
-                            .segments
-                            .iter()
-                            .all(|id| self.cache.get(id).is_some())
-                });
-                if running || throttled || sufficient {
+                let resident = buffer.verified.as_ref()
+                    .filter(|w| w.segments.iter().all(|id| self.cache.contains(id, true)))
+                    .map(|w| (w.from, w.through));
+                if running || !velvet_core::buffer::needs_probe(
+                    request.playing,
+                    buffer.last_attempt.map(|at| at.elapsed().as_secs()),
+                    request.position_ms,
+                    self.buffer_config.lookahead_seconds,
+                    resident,
+                ) {
                     None
                 } else {
                     buffer.last_attempt = Some(now);
@@ -282,7 +276,6 @@ impl StreamState {
                 recovery.preparing = false;
                 recovery.last_attempt = None;
             }
-            self.repair.cancel(sid).await;
         }
         if let Some(revision) = spawn {
             let state = self.clone();
@@ -310,7 +303,6 @@ impl StreamState {
             self.index_ahead_inner(sid, &entry, &point, revision),
         )
         .await;
-        let expired = matches!(&result, Ok(Err(reason)) if *reason == "heartbeat-expired");
         {
             let mut buffer = entry.buffer.lock().unwrap();
             if buffer.revision != revision {
@@ -332,18 +324,6 @@ impl StreamState {
                     buffer.verified = None;
                     buffer.index_status = "probe-timeout";
                 }
-            }
-        }
-        if expired {
-            // Serialize the last-viewer cleanup with a new session arriving, so
-            // an old heartbeat expiry cannot remove newly registered repair data.
-            let _lifecycle = entry.playback_lock.lock().await;
-            let active = entry.buffer.lock().unwrap().sessions.values().any(|p| {
-                !p.request.stopped
-                    && p.at.elapsed().as_secs() <= self.buffer_config.heartbeat_timeout_seconds
-            });
-            if !active {
-                self.repair.cancel(sid).await;
             }
         }
     }
@@ -377,13 +357,9 @@ impl StreamState {
                 self.buffer_config.max_probe_bytes.min(1024 * 1024 * 1024),
             )));
         }
-        let start = point.position_ms as f64 / 1000.0;
-        let end = if point.duration_ms > point.position_ms {
-            (start + self.buffer_config.lookahead_seconds.clamp(5, 300) as f64)
-                .min(point.duration_ms as f64 / 1000.0)
-        } else {
-            start + self.buffer_config.lookahead_seconds.clamp(5, 300) as f64
-        };
+        let (start, end) = velvet_core::buffer::probe_window(
+            point.position_ms, point.duration_ms, self.buffer_config.lookahead_seconds,
+        );
         let mut command = tokio::process::Command::new(&self.buffer_config.ffprobe_binary);
         command.args([
             "-v",
@@ -451,30 +427,7 @@ impl StreamState {
         }
         let value: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|_| "invalid-index")?;
-        let file_ids = {
-            let loaded = entry.loaded.lock().unwrap();
-            loaded
-                .as_ref()
-                .map(|loaded| {
-                    loaded
-                        .extents
-                        .iter()
-                        .filter_map(|ext| {
-                            ext.segments
-                                .first()
-                                .map(|segment| segment.message_id.clone())
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default()
-        };
-        let mut verified_files = std::collections::HashSet::new();
-        for id in file_ids {
-            if self.repair.verified_file(sid, &id).await {
-                verified_files.insert(id);
-            }
-        }
-        self.verified_packet_window(entry, &value, start, end, &verified_files)
+        self.verified_packet_window(entry, &value, start, end)
     }
 
     fn verified_packet_window(
@@ -483,7 +436,6 @@ impl StreamState {
         value: &serde_json::Value,
         start: f64,
         end: f64,
-        verified_files: &std::collections::HashSet<String>,
     ) -> Result<VerifiedWindow, &'static str> {
         let loaded = entry.loaded.lock().unwrap();
         let loaded = loaded.as_ref().ok_or("not-loaded")?;
@@ -500,25 +452,8 @@ impl StreamState {
         {
             let cache = self.cache.inner.lock().unwrap();
             for (ei, ext) in loaded.extents.iter().enumerate() {
-                if let Some(id) = ext
-                    .segments
-                    .first()
-                    .map(|segment| &segment.message_id)
-                    .filter(|id| verified_files.contains(*id))
-                {
-                    // A PAR2-verified immutable original file proves every byte
-                    // of this extent, including consecutive missing articles
-                    // whose individual yEnc boundaries cannot be guessed.
-                    spans.push((
-                        loaded.ext_media_start[ei],
-                        loaded.ext_media_start[ei] + ext.data_len,
-                        id.clone(),
-                        true,
-                    ));
-                    continue;
-                }
                 for segment in ext.segments.iter() {
-                    if let Some((data, from)) = cache.map.get(&segment.message_id) {
+                    if let Some((data, from, true)) = cache.map.get(&segment.message_id) {
                         let begin = (*from).max(ext.data_start);
                         let finish = (*from + data.len() as u64).min(ext.data_start + ext.data_len);
                         if begin < finish {
@@ -526,7 +461,6 @@ impl StreamState {
                                 loaded.ext_media_start[ei] + begin - ext.data_start,
                                 loaded.ext_media_start[ei] + finish - ext.data_start,
                                 segment.message_id.clone(),
-                                false,
                             ));
                         }
                     }
@@ -535,7 +469,6 @@ impl StreamState {
         }
         spans.sort_by_key(|span| span.0);
         let mut ids = std::collections::HashSet::new();
-        let mut repaired_files = std::collections::HashSet::new();
         for packet in value["packets"].as_array().ok_or("no-packets")? {
             let Some(track) = packet["stream_index"]
                 .as_u64()
@@ -577,11 +510,7 @@ impl StreamState {
                 if span.1 <= offset {
                     return Err("verified-bytes-evicted");
                 }
-                if span.3 {
-                    repaired_files.insert(span.2.clone());
-                } else {
-                    ids.insert(span.2.clone());
-                }
+                ids.insert(span.2.clone());
                 offset = span.1.min(last);
             }
             track.push((time, time + duration));
@@ -612,7 +541,6 @@ impl StreamState {
             from,
             through,
             segments: ids.into_iter().collect(),
-            repaired_files: repaired_files.into_iter().collect(),
         })
     }
 }
@@ -637,7 +565,6 @@ struct StreamEntry {
     preparation_failure: Mutex<Option<(std::time::Instant, StreamError)>>,
     startup: Mutex<Option<PreparedStartup>>,
     warm_lock: tokio::sync::Mutex<()>,
-    manifest: Mutex<Option<Arc<crate::nzb::Nzb>>>,
     /// Single-flight for the heavy load (NZB download + volume-header fetches):
     /// a serve arriving while a warm is mid-load WAITS for it instead of doing
     /// the whole thing again in parallel (async mutex — held across awaits).
@@ -759,7 +686,8 @@ pub struct SegCache {
 }
 
 struct SegCacheInner {
-    map: HashMap<String, (Arc<Vec<u8>>, u64)>,
+    // Only entries from CRC-checked BODYs can satisfy a startup probe.
+    map: HashMap<String, (Arc<Vec<u8>>, u64, bool)>,
     order: std::collections::VecDeque<String>,
     bytes: usize,
 }
@@ -777,7 +705,27 @@ impl SegCache {
     }
 
     pub fn get(&self, message_id: &str) -> Option<(Arc<Vec<u8>>, u64)> {
-        self.inner.lock().unwrap().map.get(message_id).cloned()
+        self.get_checked(message_id, false)
+    }
+
+    fn get_checked(&self, message_id: &str, require_crc: bool) -> Option<(Arc<Vec<u8>>, u64)> {
+        self.inner.lock().unwrap().map.get(message_id)
+            .filter(|(_, _, verified)| !require_crc || *verified)
+            .map(|(data, start, _)| (data.clone(), *start))
+    }
+
+    fn contains(&self, message_id: &str, require_crc: bool) -> bool {
+        self.inner.lock().unwrap().map.get(message_id)
+            .is_some_and(|(_, _, verified)| !require_crc || *verified)
+    }
+
+    /// A matching ID alone is insufficient: old decoders did not require CRC,
+    /// and a stale article offset cannot establish readiness for this window.
+    fn verified_end(&self, message_id: &str, offset: u64) -> Option<u64> {
+        let cache = self.inner.lock().unwrap();
+        let (data, start, verified) = cache.map.get(message_id)?;
+        let end = start.checked_add(data.len() as u64)?;
+        (*verified && *start <= offset && offset < end).then_some(end)
     }
 
     pub fn put(&self, message_id: &str, data: Vec<u8>, start: u64) {
@@ -787,13 +735,13 @@ impl SegCache {
         }
         g.bytes += data.len();
         g.map
-            .insert(message_id.to_string(), (Arc::new(data), start));
+            .insert(message_id.to_string(), (Arc::new(data), start, false));
         g.order.push_back(message_id.to_string());
         while g.bytes > self.max_bytes {
             let Some(old) = g.order.pop_front() else {
                 break;
             };
-            if let Some((d, _)) = g.map.remove(&old) {
+            if let Some((d, _, _)) = g.map.remove(&old) {
                 g.bytes -= d.len();
             }
         }
@@ -804,16 +752,16 @@ impl SegCache {
     /// first-writer-wins; a proven stale positioning entry must be replaceable.
     fn refresh(&self, message_id: &str, data: Vec<u8>, start: u64) {
         let mut g = self.inner.lock().unwrap();
-        if let Some((old, _)) = g.map.remove(message_id) {
+        if let Some((old, _, _)) = g.map.remove(message_id) {
             g.bytes -= old.len();
+            g.order.retain(|id| id != message_id);
         }
-        g.order.retain(|id| id != message_id);
         g.bytes += data.len();
-        g.map.insert(message_id.to_owned(), (Arc::new(data), start));
+        g.map.insert(message_id.to_owned(), (Arc::new(data), start, true));
         g.order.push_back(message_id.to_owned());
         while g.bytes > self.max_bytes {
             let Some(old) = g.order.pop_front() else { break; };
-            if let Some((data, _)) = g.map.remove(&old) { g.bytes -= data.len(); }
+            if let Some((data, _, _)) = g.map.remove(&old) { g.bytes -= data.len(); }
         }
     }
 }
@@ -823,16 +771,13 @@ pub struct StreamState {
     pub pool: Arc<Pool>,
     pub http: reqwest::Client,
     pub cache: Arc<SegCache>,
-    /// For the bad-release ledger (verified-incomplete NZBs, kept forever so the
-    /// resolver never offers them again).
+    history: Arc<crate::source_history::SourceHistory>,
     pub db: crate::db::Db,
-    streams: Arc<Mutex<HashMap<String, Arc<StreamEntry>>>>,
+    streams: Arc<Mutex<Registry>>,
     /// Bound candidate preparation across all viewers. Playback never acquires
     /// this semaphore and continues while alternate releases are prepared.
     recovery_slots: Arc<tokio::sync::Semaphore>,
-    pub repair: crate::repair::RepairRegistry,
     pub recovery_recorder: Option<Recorder>,
-    repair_enabled: bool,
     buffer_config: BufferConfig,
     local_origin: String,
     buffer_slots: Arc<tokio::sync::Semaphore>,
@@ -845,7 +790,6 @@ impl StreamState {
             http,
             db,
             Default::default(),
-            Default::default(),
             String::new(),
         )
     }
@@ -854,14 +798,12 @@ impl StreamState {
         pool: Arc<Pool>,
         http: reqwest::Client,
         db: crate::db::Db,
-        repair_config: crate::repair::RepairConfig,
         buffer_config: BufferConfig,
         local_origin: String,
     ) -> StreamState {
         StreamState {
-            repair: crate::repair::RepairRegistry::new(repair_config.clone(), pool.clone()),
+            history: Arc::new(crate::source_history::SourceHistory::load(&db)),
             recovery_recorder: None,
-            repair_enabled: repair_config.enabled,
             buffer_config: buffer_config.clone(),
             local_origin,
             buffer_slots: Arc::new(tokio::sync::Semaphore::new(2)),
@@ -874,13 +816,17 @@ impl StreamState {
                     .clamp(4 * 1024 * 1024, 1024 * 1024 * 1024),
             ),
             db,
-            streams: Arc::new(Mutex::new(HashMap::new())),
+            streams: Arc::new(Mutex::new(Registry::new(&buffer_config))),
             recovery_slots: Arc::new(tokio::sync::Semaphore::new(2)),
         }
     }
 
+    fn protect_viewer(&self, sid: &str) {
+        let lease = std::time::Duration::from_secs(self.buffer_config.heartbeat_timeout_seconds.clamp(1, 600));
+        self.streams.lock().unwrap().protect(sid, lease);
+    }
+
     pub fn set_recovery_recorder(&mut self, recorder: Recorder) {
-        self.repair.set_recorder(recorder.clone());
         self.recovery_recorder = Some(recorder);
     }
     fn record_session(&self, sid: &str, session: &str) {
@@ -909,7 +855,7 @@ impl StreamState {
             recorder.record(event);
         }
     }
-    /// Explicit owner decisions are independent of repair/verification and never
+    /// Explicit owner decisions are independent of verification and never
     /// expire. Read the ledger each time so a block also applies to warm entries
     /// and URLs already held by a client, without restarting the backend.
     fn is_blocked(&self, sid: &str) -> bool {
@@ -918,34 +864,42 @@ impl StreamState {
         ).is_ok()
     }
 
-    /// True if explicitly blocked or verified incomplete within the last 7 days. The
-    /// verdict EXPIRES: a brand-new post can be condemned mid-propagation while
-    /// its articles are still filling in, so an old verdict earns one re-check
-    /// (still bad → re-condemned with a fresh timestamp, costing one failover).
-    pub fn is_condemned(&self, nzb_url: &str) -> bool {
-        if self.is_blocked(&fnv_hex(nzb_url.as_bytes())) { return true; }
-        if self.streams.lock().unwrap().get(&fnv_hex(nzb_url.as_bytes())).is_some_and(|entry| entry.unsupported()) { return true; }
-        if self.repair_enabled {
-            return false;
-        }
-        let sid = fnv_hex(nzb_url.as_bytes());
-        let conn = self.db.lock().unwrap();
-        conn.query_row(
-            "SELECT 1 FROM bad_releases WHERE sid = ?1 \
-             AND found_at > (strftime('%s','now') - 7*86400) * 1000",
-            [&sid],
-            |_| Ok(()),
-        )
-        .is_ok()
+    /// Resolver and readiness batches take one snapshot instead of locking
+    /// SQLite for each candidate. The media endpoint always rechecks live.
+    /// Fall back to indexed single lookups on errors or very large blocklists.
+    pub(crate) fn owner_blocks(&self) -> impl Fn(&str) -> bool + '_ {
+        const MAX_BLOCKS: usize = 4096;
+        let load = || -> rusqlite::Result<_> {
+            let conn = self.db.lock().unwrap();
+            let mut q = conn.prepare_cached("SELECT sid FROM blocked_releases LIMIT ?1")?;
+            let rows = q.query_map([MAX_BLOCKS + 1], |row| row.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<std::collections::HashSet<_>>>()
+        };
+        let snapshot = load().ok().filter(|set| set.len() <= MAX_BLOCKS);
+        move |sid| snapshot.as_ref().map_or_else(|| self.is_blocked(sid), |set| set.contains(sid))
     }
 
-    fn condemn(&self, sid: &str, nzb_url: &str, reason: &str) {
-        let conn = self.db.lock().unwrap();
-        let _ = conn.execute(
-            "INSERT OR REPLACE INTO bad_releases (sid, nzb_url, reason, found_at) \
-             VALUES (?1, ?2, ?3, strftime('%s','now')*1000)",
-            rusqlite::params![sid, nzb_url, reason],
-        );
+    #[cfg(test)]
+    pub fn is_condemned(&self, url: &str) -> bool {
+        self.skip_source(url, &self.owner_blocks())
+    }
+
+    /// A permanent owner decision always wins. A server-confirmed bad source
+    /// is skipped across profiles and restarts for up to a week.
+    pub(crate) fn skip_source(&self, nzb_url: &str, blocked: &impl Fn(&str) -> bool) -> bool {
+        let sid = fnv_hex(nzb_url.as_bytes());
+        if self.history.confirmed(&sid).is_some() {
+            if let Some(recorder) = &self.recovery_recorder { recorder.source_skipped(&sid, None); }
+            return true;
+        }
+        blocked(&sid)
+            || self.streams.lock().unwrap().get(&sid).is_some_and(|entry| entry.unsupported())
+    }
+
+    fn condemn(&self, sid: &str, _nzb_url: &str, reason: &str) {
+        if self.history.reject(&self.db, sid, reason) {
+            if let Some(recorder) = &self.recovery_recorder { recorder.source_rejected(sid, reason); }
+        }
     }
 
     /// Condemn by sid (used when a hole is discovered mid-stream): flips the
@@ -953,10 +907,24 @@ impl StreamState {
     fn condemn_sid(&self, sid: &str, reason: &str) {
         let entry = self.lookup(sid);
         let Some(entry) = entry else { return };
+        self.condemn(sid, &entry.nzb_url, reason);
         if let Some(l) = entry.loaded.lock().unwrap().as_mut() {
             l.complete = Some(false);
+        };
+    }
+
+    /// The durable verdict controls expiry even if its layout stays hot for
+    /// the entire week. Publish failures to history before setting complete.
+    fn confirmed_failure(&self, sid: &str, entry: &StreamEntry) -> bool {
+        let mut loaded = entry.loaded.lock().unwrap();
+        if self.history.confirmed(sid).is_some() {
+            return true;
         }
-        self.condemn(sid, &entry.nzb_url, reason);
+        if let Some(layout) = loaded.as_mut().filter(|l| l.complete == Some(false)) {
+            layout.complete = None;
+            entry.verification_attempt.lock().unwrap().take();
+        }
+        false
     }
 
     /// Register the exact source privately so its public id survives a restart.
@@ -1013,8 +981,10 @@ impl StreamState {
         // Never lock the registry while holding the database lock.
         let mut streams = self.streams.lock().unwrap();
         for (id, url) in distinct {
-            streams.entry(id.clone()).or_insert_with(|| Self::entry(url.to_owned()));
+            streams.register(id, url);
         }
+        drop(streams);
+        Registry::prune(&self.streams);
         ids
     }
 
@@ -1026,7 +996,6 @@ impl StreamState {
             preparation_failure: Mutex::new(None),
             startup: Mutex::new(None),
             warm_lock: tokio::sync::Mutex::new(()),
-            manifest: Mutex::new(None),
             load_lock: tokio::sync::Mutex::new(()),
             verify_lock: tokio::sync::Mutex::new(()),
             playback_lock: tokio::sync::Mutex::new(()),
@@ -1042,7 +1011,7 @@ impl StreamState {
         if !valid_stream_id(sid) {
             return None;
         }
-        if let Some(entry) = self.streams.lock().unwrap().get(sid).cloned() {
+        if let Some(entry) = self.streams.lock().unwrap().lookup(sid) {
             return Some(entry);
         }
         let nzb_url: String = {
@@ -1065,12 +1034,9 @@ impl StreamState {
             );
             url
         };
-        let mut map = self.streams.lock().unwrap();
-        Some(
-            map.entry(sid.to_owned())
-                .or_insert_with(|| Self::entry(nzb_url))
-                .clone(),
-        )
+        let entry = self.streams.lock().unwrap().register(sid, &nzb_url).clone();
+        Registry::prune(&self.streams);
+        Some(entry)
     }
 
     pub fn is_registered(&self, sid: &str) -> bool {
@@ -1085,7 +1051,7 @@ impl StreamState {
         let startup = entry.startup.lock().unwrap();
         let Some(startup) = startup.as_ref() else { return false };
         if (require_crc && !startup.crc_verified) || startup.at.elapsed().as_secs() >= 1800 || startup.segments.is_empty()
-            || !startup.segments.iter().all(|id| self.cache.get(id).is_some()) {
+            || !startup.segments.iter().all(|id| self.cache.contains(id, require_crc)) {
             return false;
         }
         let loaded = entry.loaded.lock().unwrap();
@@ -1097,7 +1063,7 @@ impl StreamState {
             let Some(ei) = loaded.ext_media_start.iter().rposition(|&start| start <= position) else { return false };
             let extent = &loaded.extents[ei];
             let offset = extent.data_start + position - loaded.ext_media_start[ei];
-            startup.segments.iter().any(|id| self.cache.get(id).is_some_and(|(data, start)| {
+            startup.segments.iter().any(|id| self.cache.get_checked(id, require_crc).is_some_and(|(data, start)| {
                 start <= offset && offset < start.saturating_add(data.len() as u64)
                     && extent.segments.iter().any(|segment| segment.message_id == *id)
             }))
@@ -1105,12 +1071,20 @@ impl StreamState {
     }
 
     pub fn source_readiness(&self, sid: &str) -> SourceReadiness {
-        if self.is_blocked(sid) {
+        self.readiness_with_blocks(sid, &|id| self.is_blocked(id))
+    }
+
+    pub(crate) fn readiness_with_blocks(&self, sid: &str, blocked: &impl Fn(&str) -> bool) -> SourceReadiness {
+        if let Some(retry) = self.history.wait(sid) {
+            return SourceReadiness { status: "unavailable", retry_after_seconds: Some(retry) };
+        }
+        if blocked(sid) {
             return SourceReadiness { status: "unavailable", retry_after_seconds: None };
         }
         let Some(entry) = self.lookup(sid) else {
             return SourceReadiness { status: "unverified", retry_after_seconds: None };
         };
+        self.confirmed_failure(sid, &entry);
         if let Some((_, retry)) = entry.preparation_failure() {
             return SourceReadiness { status: "unavailable", retry_after_seconds: Some(retry) };
         }
@@ -1122,10 +1096,18 @@ impl StreamState {
 
     /// Associate only candidates from the same resolver response (same title
     /// and episode). Never discover arbitrary sources from a client URL.
+    #[cfg(test)]
     pub fn set_recovery_candidates(&self, sids: &[String]) {
+        self.associate_candidates(sids, &self.owner_blocks())
+    }
+
+    pub(crate) fn associate_candidates(&self, sids: &[String], blocked: &impl Fn(&str) -> bool) {
         let entries = self.streams.lock().unwrap();
         let mut seen = std::collections::HashSet::new();
-        let candidates = Arc::new(sids.iter().filter(|sid| !self.is_blocked(sid) && entries.contains_key(*sid) && seen.insert((*sid).clone())).cloned().collect());
+        let candidates = Arc::new(sids.iter().filter(|sid| {
+            !blocked(sid) && entries.get(sid).is_some() && self.history.wait(sid).is_none()
+                && seen.insert((*sid).clone())
+        }).cloned().collect());
         for sid in sids {
             if let Some(entry) = entries.get(sid) {
                 entry.recovery.lock().unwrap().candidates = Arc::clone(&candidates);
@@ -1136,10 +1118,11 @@ impl StreamState {
     fn health(&self, sid: &str) -> Option<StreamHealth> {
         let entry = self.lookup(sid)?;
         let blocked = self.is_blocked(sid);
+        let confirmed = self.confirmed_failure(sid, &entry);
         let entries = self.streams.lock().unwrap();
         let (complete, has_layout) = {
             let loaded = entry.loaded.lock().unwrap();
-            (loaded.as_ref().and_then(|l| l.complete), loaded.is_some())
+            (if confirmed { Some(false) } else { loaded.as_ref().and_then(|l| l.complete) }, loaded.is_some())
         };
         let failure = entry.preparation_failure();
         let status = if blocked { "unavailable" } else if entry.unsupported() { "unsupported" } else if failure.is_some() && !has_layout { "unavailable" } else { match complete {
@@ -1165,7 +1148,7 @@ impl StreamState {
                 && prepared
                     .segments
                     .iter()
-                    .all(|id| self.cache.get(id).is_some())
+                    .all(|id| self.cache.contains(id, self.buffer_config.enabled))
         });
         Some(StreamHealth {
             error_code: if blocked { Some("blocked_release") } else { match status { "unsupported" => Some("unsupported_archive"), "incomplete" => Some("missing_articles"), "unavailable" => failure.map(|(error, _)| error.code()), _ => None } },
@@ -1255,6 +1238,7 @@ pub async fn verify_stream(st: &StreamState, sid: &str) -> anyhow::Result<bool> 
     // as healthy to a concurrent warm. The guard also releases on cancellation.
     let _verification = entry.verify_lock.lock().await;
     if st.is_blocked(sid) { return Err(StreamError::BlockedRelease.into()); }
+    if st.confirmed_failure(sid, &entry) { return Ok(false); }
     if let Some(l) = entry.loaded.lock().unwrap().as_ref() {
         if let Some(v) = l.complete {
             return Ok(v);
@@ -1282,21 +1266,8 @@ async fn verify_stream_inner(
     };
     let health = st.pool.completeness(&ids).await;
     let ok = health.is_complete();
-    if st.repair_enabled && !ok {
-        // A missing STAT is a repair opportunity, not proof that original bytes
-        // cannot be recovered. Only the actual bounded reader may fail.
-        return Ok(true);
-    }
     if !ok && health.missing == 0 {
         anyhow::bail!("verification incomplete: providers temporarily unavailable");
-    }
-    if let Some(l) = entry.loaded.lock().unwrap().as_mut() {
-        // A BODY failure discovered during the sweep is stronger evidence than
-        // an earlier STAT success. Never erase an already-confirmed hole.
-        if l.complete == Some(false) {
-            return Ok(false);
-        }
-        l.complete = Some(ok);
     }
     if !ok {
         let reason = format!(
@@ -1304,8 +1275,13 @@ async fn verify_stream_inner(
             health.missing, health.total
         );
         tracing::warn!("stream {sid} verified INCOMPLETE ({reason}) — condemned");
-        st.condemn(sid, &entry.nzb_url, &reason);
+        st.condemn_sid(sid, &reason);
     } else {
+        if let Some(l) = entry.loaded.lock().unwrap().as_mut() {
+            // A simultaneous BODY failure is stronger evidence than STAT success.
+            if l.complete == Some(false) { return Ok(false); }
+            l.complete = Some(true);
+        }
         tracing::info!("stream {sid} verified complete ({} segments)", health.total);
     }
     Ok(ok)
@@ -1317,9 +1293,11 @@ async fn verify_stream_inner(
 /// too). A previous warm is reused only while its actual bytes remain cached.
 pub async fn warm_head(st: StreamState, sid: String, fraction: Option<f64>) -> anyhow::Result<()> {
     if st.is_blocked(&sid) { return Err(StreamError::BlockedRelease.into()); }
+    if st.history.confirmed(&sid).is_some() { return Err(StreamError::MissingArticles.into()); }
     let entry = st.lookup(&sid).ok_or(StreamError::UnknownStream)?;
     let _flight = entry.warm_lock.lock().await;
     if st.is_blocked(&sid) { return Err(StreamError::BlockedRelease.into()); }
+    if st.confirmed_failure(&sid, &entry) { return Err(StreamError::MissingArticles.into()); }
     if st.warm_bytes_cached(&entry, false) && entry.startup.lock().unwrap().as_ref().is_some_and(|p| {
         p.full_warm && match (p.fraction, fraction) {
             (_, None) => true,
@@ -1329,22 +1307,34 @@ pub async fn warm_head(st: StreamState, sid: String, fraction: Option<f64>) -> a
     }) { return Ok(()); }
     let segments = warm_region(&st, &sid, fraction).await?;
     *entry.startup.lock().unwrap() = Some(PreparedStartup {
-        segments, at: std::time::Instant::now(), fraction, full_warm: true, crc_verified: st.repair_enabled,
+        segments, at: std::time::Instant::now(), fraction, full_warm: true, crc_verified: st.buffer_config.enabled,
     });
     Ok(())
 }
 
-/// Read exact checksummed media windows without a whole-release STAT or waiting
-/// for PAR2. This establishes startup readiness, never whole-file completeness.
+/// Checksum actual media windows without a whole-release STAT.
 pub async fn warm_startup(st: StreamState, sid: String) -> anyhow::Result<()> {
     if st.is_blocked(&sid) { return Err(StreamError::BlockedRelease.into()); }
+    if st.history.confirmed(&sid).is_some() { return Err(StreamError::MissingArticles.into()); }
     let entry = st.lookup(&sid).ok_or(StreamError::UnknownStream)?;
+    if st.history.wait(&sid).is_some() { return Err(StreamError::UpstreamUnavailable.into()); }
+    let result = check_startup(st.clone(), sid.clone(), entry).await;
+    if let Err(error) = &result {
+        if StreamError::from_preparation(error) == StreamError::UpstreamUnavailable {
+            st.history.back_off(&sid);
+        }
+    }
+    result
+}
+
+async fn check_startup(st: StreamState, sid: String, entry: Arc<StreamEntry>) -> anyhow::Result<()> {
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         let _flight = entry.warm_lock.lock().await;
         if st.is_blocked(&sid) { return Err(StreamError::BlockedRelease.into()); }
-        if entry.preparation_failure().is_some() { return Err(StreamError::UpstreamUnavailable.into()); }
+        if st.confirmed_failure(&sid, &entry) { return Err(StreamError::MissingArticles.into()); }
+        if st.history.wait(&sid).is_some() || entry.preparation_failure().is_some() { return Err(StreamError::UpstreamUnavailable.into()); }
         if st.startup_cached(&entry) { return Ok(()); }
-        ensure_loaded_context(st.clone(), entry.clone(), "startup", None).await?;
+        ensure_loaded_context(st.clone(), entry.clone(), "startup").await?;
         let (extents, starts, total) = {
             let loaded = entry.loaded.lock().unwrap();
             let loaded = loaded.as_ref().unwrap();
@@ -1352,7 +1342,9 @@ pub async fn warm_startup(st: StreamState, sid: String) -> anyhow::Result<()> {
         };
         let mut ids = Vec::new();
         let mut decoded_bytes = 0usize;
-        for (mut position, end) in [(0, total.min(2 * 1024 * 1024)), (total.saturating_sub(2 * 1024 * 1024), total)] {
+        let window = 2 * 1024 * 1024;
+        let head_end = total.min(window);
+        for (mut position, end) in [(0, head_end), (total.saturating_sub(window).max(head_end), total)] {
             while position < end {
                 let ei = starts.iter().rposition(|&start| start <= position).ok_or(StreamError::UpstreamUnavailable)?;
                 let extent = &extents[ei];
@@ -1365,16 +1357,21 @@ pub async fn warm_startup(st: StreamState, sid: String) -> anyhow::Result<()> {
                         return Err(StreamError::UpstreamUnavailable.into());
                     }
                     let segment = &extent.segments[idx];
-                    // Legacy cache writers may predate strict CRC validation;
-                    // establish this readiness from actual verified bodies.
+                    // Reuse the verified raw layout probe and any overlapping
+                    // windows. Never re-download a resident, checksummed range.
+                    if let Some(last) = st.cache.verified_end(&segment.message_id, offset) {
+                        let take = (last - offset).min(end - position).min(extent.data_len - (position - starts[ei]));
+                        if take == 0 { return Err(StreamError::UpstreamUnavailable.into()); }
+                        if ids.last() != Some(&segment.message_id) {
+                            ids.push(segment.message_id.clone());
+                        }
+                        position += take;
+                        break;
+                    }
                     let fetched = st.pool.fetch_decoded_background(&extent.group, &segment.message_id).await;
                     let decoded = match fetched {
                         crate::pool::DecodedFetch::Found(decoded) => decoded,
-                        failure => {
-                            let error = if matches!(failure, crate::pool::DecodedFetch::Missing) { StreamError::MissingArticles } else { StreamError::UpstreamUnavailable };
-                            entry.failed_preparation(error);
-                            return Err(error.into());
-                        }
+                        failure => return Err(failed_article(&st, &entry, &sid, failure).into()),
                     };
                     decoded_bytes += decoded.data.len();
                     let start = decoded.part_begin.unwrap_or(1) - 1;
@@ -1439,15 +1436,13 @@ async fn warm_region(
             .map(|(ei, idx)| {
                 let ext = &extents[ei];
                 let state = st.clone();
-                let sid = sid.to_string();
-                let cache = st.cache.clone();
                 let group = ext.group.clone();
                 let seg = ext.segments[idx].clone();
                 let part_size = ext.part_size;
                 async move {
-                    let (data, start) =
-                        fetch_recovering(&state, &sid, &group, &seg, part_size, idx, true).await?;
-                    cache.put(&seg.message_id, data, start);
+                    if !state.cache.contains(&seg.message_id, state.buffer_config.enabled) {
+                        fetch_article(&state, &group, &seg, part_size, idx, true).await?;
+                    }
                     Ok::<_, FetchFailure>(seg.message_id)
                 }
             })
@@ -1458,7 +1453,7 @@ async fn warm_region(
             match outcome {
                 Ok(id) => warmed_ids.push(id),
                 Err(error) => {
-                    if error.confirmed_bad() && !st.repair_enabled {
+                    if error.confirmed_bad() {
                         st.condemn_sid(sid, error.reason());
                     }
                     anyhow::bail!("{}", error.reason());
@@ -1508,7 +1503,7 @@ async fn prepare_recovery_inner(st: &StreamState, sid: &str, entry: &Arc<StreamE
     if st.is_blocked(sid) { return; }
     let mut candidates = {
         let recovery = entry.recovery.lock().unwrap();
-        let mut candidates: Vec<_> = recovery.candidates.iter().filter(|candidate| *candidate != sid && !st.is_blocked(candidate)).cloned().collect();
+        let mut candidates: Vec<_> = recovery.candidates.iter().filter(|candidate| *candidate != sid && !st.is_blocked(candidate) && st.history.wait(candidate).is_none()).cloned().collect();
         if let Some(prepared) = &recovery.prepared {
             candidates.retain(|candidate| candidate != &prepared.sid);
             if !st.is_blocked(&prepared.sid) { candidates.insert(0, prepared.sid.clone()); }
@@ -1520,11 +1515,13 @@ async fn prepare_recovery_inner(st: &StreamState, sid: &str, entry: &Arc<StreamE
         if st.is_blocked(sid) { return; }
         // Discovery runs after the resolver response. Consult live readiness
         // every time, so a now-ready source at rank29 can be prepared first.
-        candidates.sort_by_key(|candidate| match st.source_readiness(candidate).status {
+        candidates.sort_by_cached_key(|candidate| match st.source_readiness(candidate).status {
             "ready" => 0, "unavailable" => 2, _ => 1,
         });
         let candidate = candidates.remove(0);
         if st.source_readiness(&candidate).status == "unavailable" { continue; }
+        // Keep the alternate resident through both warms and publication.
+        let Some(_candidate_lease) = st.lookup(&candidate) else { continue; };
         let fraction = entry.recovery.lock().unwrap().desired_fraction;
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(20).min(deadline.saturating_duration_since(tokio::time::Instant::now())),
@@ -1552,6 +1549,12 @@ async fn prepare_recovery_inner(st: &StreamState, sid: &str, entry: &Arc<StreamE
                         }
                         _ => continue,
                     }
+                }
+                {
+                    let mut streams = st.streams.lock().unwrap();
+                    let ttl = std::time::Duration::from_secs(90);
+                    streams.protect(sid, ttl);
+                    streams.protect(&candidate, ttl);
                 }
                 entry.recovery.lock().unwrap().prepared = Some(PreparedRecovery {
                     sid: candidate,
@@ -1601,29 +1604,11 @@ async fn health(
     match st.health(&id) {
         Some(mut health) => {
             if let Some(entry) = st.lookup(&id).filter(|_| !st.is_blocked(&id)) {
-                let file_ids = entry
-                    .buffer
-                    .lock()
-                    .unwrap()
-                    .verified
-                    .as_ref()
-                    .map(|window| window.repaired_files.clone())
-                    .unwrap_or_default();
-                let mut verified_files = std::collections::HashSet::new();
-                for file in file_ids {
-                    if st.repair.verified_file(&id, &file).await {
-                        verified_files.insert(file);
-                    }
-                }
                 health.exact_recovery = st.buffer_health_for(
-                    &entry,
-                    query.get("sessionId").map(String::as_str),
-                    &verified_files,
+                    &entry, query.get("sessionId").map(String::as_str),
                 );
             }
-            let mut value = serde_json::to_value(health).unwrap_or_default();
-            value["repair"] = serde_json::to_value(st.repair.status(&id).await).unwrap_or_default();
-            ([(header::CACHE_CONTROL, "no-store")], Json(value)).into_response()
+            ([(header::CACHE_CONTROL, "no-store")], Json(health)).into_response()
         }
         None => StatusCode::NOT_FOUND.into_response(),
     }
@@ -1650,7 +1635,9 @@ async fn readiness(State(st): State<StreamState>, Json(request): Json<ReadinessR
     if request.stream_ids.len() > 256 || request.stream_ids.iter().any(|sid| !valid_stream_id(sid) || !seen.insert(sid)) {
         return (StatusCode::BAD_REQUEST, "expected at most 256 unique stream IDs").into_response();
     }
-    let streams: HashMap<_, _> = request.stream_ids.iter().map(|sid| (sid, st.source_readiness(sid))).collect();
+    let blocked = st.owner_blocks();
+    let streams: HashMap<_, _> = request.stream_ids.iter()
+        .map(|sid| (sid, st.readiness_with_blocks(sid, &blocked))).collect();
     ([(header::CACHE_CONTROL, "no-store")], Json(serde_json::json!({ "streams": streams }))).into_response()
 }
 
@@ -1731,6 +1718,12 @@ async fn serve(
     } else {
         None
     };
+    if st.confirmed_failure(&id, &entry) {
+        if let Some(recorder) = &st.recovery_recorder {
+            recorder.source_skipped(&id, loading_session.as_deref());
+        }
+        return StreamError::MissingArticles.response();
+    }
     if let Some(session) = &loading_session {
         st.record_session(&id, session);
     }
@@ -1739,7 +1732,7 @@ async fn serve(
     } else {
         "foreground"
     };
-    if let Err(e) = ensure_loaded_context(st.clone(), entry.clone(), trigger, loading_session).await
+    if let Err(e) = ensure_loaded_context(st.clone(), entry.clone(), trigger).await
     {
         tracing::warn!("stream {id}: preparation failed ({})", StreamError::from_preparation(&e).code());
         if !headers.contains_key("x-velvet-probe") {
@@ -1772,7 +1765,7 @@ async fn serve(
     match complete {
         // Verified holes: refuse so the app fails over at a clean request
         // boundary — never let the parser hit a zero-filled gap mid-scene.
-        Some(false) if !st.repair_enabled => {
+        Some(false) => {
             return StreamError::MissingArticles.response();
         }
         // Not verified yet: serve optimistically (never block byte 0) and let a
@@ -1786,7 +1779,7 @@ async fn serve(
                 let _ = verify_stream(&vst, &vid).await;
             });
         }
-        Some(true) | Some(false) => {}
+        Some(true) => {}
     }
 
     // Parse a single Range: `bytes=start-end` (end optional).
@@ -1815,10 +1808,11 @@ async fn serve(
     } else {
         None
     };
-    if let Some(session) = &playback_session {
-        st.record_session(&id, session);
+    if probe_budget.is_none() {
+        st.protect_viewer(&id);
     }
     let gen = StreamGen {
+        _entry: entry,
         playback_session,
         probe_budget,
         extents,
@@ -1851,28 +1845,33 @@ async fn serve(
     resp.body(body).unwrap()
 }
 
+/// An outage on even one provider is ambiguous. Only conclusive failures
+/// across all providers are evidence against the source itself.
+fn failed_article(st: &StreamState, entry: &StreamEntry, sid: &str, failure: crate::pool::DecodedFetch) -> StreamError {
+    use crate::pool::DecodedFetch;
+    let error = match failure {
+        DecodedFetch::Missing | DecodedFetch::Corrupt => {
+            st.condemn_sid(sid, if matches!(failure, DecodedFetch::Missing) { "article_missing" } else { "article_corrupt" });
+            StreamError::MissingArticles
+        }
+        DecodedFetch::Unavailable => StreamError::UpstreamUnavailable,
+        DecodedFetch::Found(_) => unreachable!("successful provider result"),
+    };
+    entry.failed_preparation(error);
+    error
+}
+
 async fn ensure_loaded(st: StreamState, entry: Arc<StreamEntry>) -> anyhow::Result<()> {
-    ensure_loaded_context(st, entry, "ahead", None).await
+    ensure_loaded_context(st, entry, "ahead").await
 }
 async fn ensure_loaded_context(
     st: StreamState,
     entry: Arc<StreamEntry>,
     trigger: &'static str,
-    session: Option<String>,
 ) -> anyhow::Result<()> {
     if st.is_blocked(&fnv_hex(entry.nzb_url.as_bytes())) { return Err(StreamError::BlockedRelease.into()); }
     let background = trigger != "foreground";
-    // Fast path: already loaded (brief lock, no await held).
     if entry.loaded.lock().unwrap().is_some() {
-        if st.repair_enabled {
-            let manifest = entry.manifest.lock().unwrap().clone();
-            if let Some(manifest) = manifest {
-                let _ = st
-                    .repair
-                    .register(&fnv_hex(entry.nzb_url.as_bytes()), manifest)
-                    .await;
-            }
-        }
         return Ok(());
     }
     if let Some((error, _)) = entry.preparation_failure() { return Err(error.into()); }
@@ -1899,14 +1898,9 @@ async fn ensure_loaded_context(
         .error_for_status()?
         .bytes()
         .await?;
-    let parsed = Arc::new(crate::nzb::parse(&nzb_bytes)?);
-    *entry.manifest.lock().unwrap() = Some(parsed.clone());
+    let mut parsed = crate::nzb::parse(&nzb_bytes)?;
+    drop(nzb_bytes);
     let sid = fnv_hex(entry.nzb_url.as_bytes());
-    if st.repair_enabled {
-        if st.repair.register(&sid, parsed.clone()).await.is_err() {
-            tracing::debug!("stream {sid}: bounded repair registration unavailable");
-        }
-    }
 
     // Build the media as extents: a raw media file → one extent; otherwise try to
     // stream from inside a store-mode archive — RAR5 volumes (many extents) or a
@@ -1915,61 +1909,29 @@ async fn ensure_loaded_context(
     // over. 7z is <1% of releases and always co-listed with raw/rar, so we cover
     // only the cheap store-mode case and let the rest fail over fast.
     let (extents, total_size) = if let Some(file) = parsed.primary_file() {
-        let group = file.groups.first().cloned().unwrap_or_default();
-        let segments = file.segments.clone();
+        let index = parsed.files.iter().position(|candidate| std::ptr::eq(candidate, file)).unwrap();
+        let file = parsed.files.swap_remove(index);
+        drop(parsed);
+        let group = file.groups.into_iter().next().unwrap_or_default();
+        let segments = file.segments;
         let first = segments
             .first()
             .ok_or_else(|| anyhow::anyhow!("no segments"))?;
-        let (part_size, total) = if st.repair_enabled || trigger == "startup" {
-            let started = std::time::Instant::now();
-            let (attempt, rescued) = if background {
-                st.pool.fetch_decoded_observed_background(&group, &first.message_id).await
+        let (part_size, total) = if st.pool.verifies_articles() || st.buffer_config.enabled || trigger == "startup" {
+            let result = if background {
+                st.pool.fetch_decoded_background(&group, &first.message_id).await
             } else {
-                st.pool.fetch_decoded_observed(&group, &first.message_id).await
+                st.pool.fetch_decoded(&group, &first.message_id).await
             };
-            let decoded = match attempt {
-                crate::pool::DecodedFetch::Found(decoded) => {
-                    if rescued {
-                        st.repair
-                            .provider_rescue(
-                                &sid,
-                                &first.message_id,
-                                &decoded,
-                                trigger,
-                                started.elapsed().as_millis().min(u64::MAX as u128) as u64,
-                            )
-                            .await;
-                    }
-                    decoded
-                }
-                failure => {
-                    let error = if matches!(failure, crate::pool::DecodedFetch::Missing) { StreamError::MissingArticles } else { StreamError::UpstreamUnavailable };
-                    if trigger == "startup" {
-                        entry.failed_preparation(error);
-                        return Err(error.into());
-                    }
-                    match st.repair.recover_context(&sid, &first.message_id, trigger, session.as_deref()).await {
-                        Ok(decoded) => decoded,
-                        Err(repair_error) => {
-                            // A real read plus exhausted repair must not launch
-                            // the same expensive job on every resolve. Provider
-                            // uncertainty remains temporary, never condemned.
-                            if !matches!(repair_error,
-                                crate::repair::RepairError::Cancelled | crate::repair::RepairError::UnknownSource
-                                | crate::repair::RepairError::Timeout | crate::repair::RepairError::Io) {
-                                entry.failed_preparation(error);
-                            }
-                            return Err(error.into());
-                        }
-                    }
-                },
+            let decoded = match result {
+                crate::pool::DecodedFetch::Found(decoded) => decoded,
+                failure => return Err(failed_article(&st, &entry, &sid, failure).into()),
             };
-            let _ = st.repair.remember(&sid, &first.message_id, &decoded).await;
             let part = decoded.data.len() as u64;
             let total = decoded
                 .total_size
                 .ok_or_else(|| anyhow::anyhow!("initial article missing exact total size"))?;
-            st.cache.put(
+            st.cache.refresh(
                 &first.message_id,
                 decoded.data,
                 decoded.part_begin.unwrap_or(1) - 1,
@@ -1985,15 +1947,16 @@ async fn ensure_loaded_context(
                 crate::pool::CheckedFetch::Found(raw) => {
                     let dec = crate::yenc::decode(&raw)?;
                     let part = dec.data.len() as u64;
-                    (
-                        part,
-                        dec.total_size
-                            .unwrap_or_else(|| part * segments.len() as u64),
-                    )
+                    let total = dec.total_size.unwrap_or_else(|| part * segments.len() as u64);
+                    // May be a legacy unchecked body. Reuse for ordinary range
+                    // reads but never treat it as a verified startup window.
+                    if part > 0 {
+                        st.cache.put(&first.message_id, dec.data, dec.part_begin.unwrap_or(1).saturating_sub(1));
+                    }
+                    (part, total)
                 }
                 crate::pool::CheckedFetch::Missing => {
-                    entry.failed_preparation(StreamError::MissingArticles);
-                    return Err(StreamError::MissingArticles.into());
+                    return Err(failed_article(&st, &entry, &sid, crate::pool::DecodedFetch::Missing).into());
                 },
                 crate::pool::CheckedFetch::Unavailable => {
                     entry.failed_preparation(StreamError::UpstreamUnavailable);
@@ -2049,38 +2012,33 @@ async fn ensure_loaded_context(
     // runs ASYNC (verify_stream) — during warms and right after a first serve —
     // and lands its verdict in `complete` for every later request to honor.
 
-    // Store (a concurrent first-request may have loaded it meanwhile — first wins).
-    let mut guard = entry.loaded.lock().unwrap();
-    if guard.is_none() {
-        *guard = Some(Loaded {
-            extents: Arc::new(extents),
-            ext_media_start: Arc::new(ext_media_start),
-            total_size,
-            complete: None,
-        });
-    }
+    // Never retain a parsed NZB. Only the media's extent map is needed.
+    let layout = Loaded {
+        extents: Arc::new(extents),
+        ext_media_start: Arc::new(ext_media_start),
+        total_size,
+        complete: None,
+    };
+    let weight = registry::layout_size(&layout);
+    *entry.loaded.lock().unwrap() = Some(layout);
     *entry.preparation_failure.lock().unwrap() = None;
+    st.streams.lock().unwrap().charge(&sid, weight);
+    Registry::prune(&st.streams);
     Ok(())
 }
-
-/// How many segments to keep in flight ahead of the emit position. At ~700KB
-/// decoded per segment this is ~22MB of pipeline: throughput ≈ window / RTT, so
-/// with ~1s effective per-segment RTT this sustains ~20MB/s — comfortable
-/// headroom over a TrueHD DoVi remux's 12-15MB/s peaks (serial fetching capped a
-/// stream at ~1MB/s; 16 segments measured 10-12MB/s, too tight for remux peaks).
-/// Still a modest slice of the 170-connection budget, so several viewers coexist.
-const LOOKAHEAD: usize = 32;
 
 /// The streaming generator: walks the media file's extents (one for a raw post,
 /// several for a RAR release), and within each extent fetches segments on demand.
 /// It locates the exact segment for the current media position via each segment's
 /// real =ypart offset, so both seeks and volume boundaries are byte-accurate.
 ///
-/// After positioning, upcoming segments are fetched through a spawned LOOKAHEAD
+/// After positioning, upcoming segments are fetched through a bounded read-ahead
 /// pipeline (`inflight` always holds segments `[seg_idx, seg_idx+len)` of the
 /// current extent, in order), so the server buffers AHEAD of the playhead and one
 /// slow article no longer stalls the stream.
 struct StreamGen {
+    // A range response can outlive its handler and heartbeat by minutes.
+    _entry: Arc<StreamEntry>,
     playback_session: Option<String>,
     probe_budget: Option<Arc<std::sync::atomic::AtomicU64>>,
     extents: Arc<Vec<Extent>>,
@@ -2160,90 +2118,38 @@ async fn fetch_streaming(
     }
 }
 
-/// Beta reads preserve exact original-file offsets and the HTTP resource. Every
-/// ordinary successful fetch is persisted, so repair can reuse already verified
-/// data. A failed speculative fetch never poisons concurrent range requests.
-async fn fetch_recovering(
+/// With packet verification enabled, admit only checksummed provider bytes.
+/// The provider pool tries the same article on each configured backup first.
+async fn fetch_article(
     st: &StreamState,
-    sid: &str,
     group: &str,
     seg: &crate::nzb::Segment,
     part_size: u64,
     idx: usize,
     background: bool,
 ) -> Result<(Vec<u8>, u64), FetchFailure> {
-    fetch_recovering_context(
-        st,
-        sid,
-        group,
-        seg,
-        part_size,
-        idx,
-        background,
-        None,
-        if background { "ahead" } else { "foreground" },
-    )
-    .await
-}
-async fn fetch_recovering_context(
-    st: &StreamState,
-    sid: &str,
-    group: &str,
-    seg: &crate::nzb::Segment,
-    part_size: u64,
-    idx: usize,
-    background: bool,
-    session: Option<&str>,
-    trigger: &'static str,
-) -> Result<(Vec<u8>, u64), FetchFailure> {
-    if !st.repair_enabled {
+    if !st.pool.verifies_articles() && !st.buffer_config.enabled {
         return fetch_streaming(&st.pool, &st.cache, group, seg, part_size, idx, background).await;
     }
-    if let Some((data, start)) = st.cache.get(&seg.message_id) {
+    // Match the range positioner's cache decision. Otherwise a legacy cache
+    // hit would issue a fresh fetch and then a redundant positioning retry.
+    // A strict pool only ever populates this cache with verified bytes.
+    if let Some((data, start)) = st.cache.get_checked(&seg.message_id, st.buffer_config.enabled) {
         return Ok((data.as_ref().clone(), start));
     }
-    let decoded = if let Some(decoded) = st.repair.read(sid, &seg.message_id).await {
-        decoded
+    let result = if background {
+        st.pool.fetch_decoded_background(group, &seg.message_id).await
     } else {
-        let started = std::time::Instant::now();
-        let (attempt, rescued) = if background {
-            st.pool.fetch_decoded_observed_background(group, &seg.message_id).await
-        } else {
-            st.pool.fetch_decoded_observed(group, &seg.message_id).await
-        };
-        match attempt {
-            crate::pool::DecodedFetch::Found(decoded) => {
-                if rescued {
-                    st.repair
-                        .provider_rescue(
-                            sid,
-                            &seg.message_id,
-                            &decoded,
-                            trigger,
-                            started.elapsed().as_millis().min(u64::MAX as u128) as u64,
-                        )
-                        .await;
-                }
-                let _ = st.repair.remember(sid, &seg.message_id, &decoded).await;
-                decoded
-            }
-            failure => st
-                .repair
-                .recover_context(sid, &seg.message_id, trigger, session)
-                .await
-                .map_err(|_| match failure {
-                    crate::pool::DecodedFetch::Missing => FetchFailure::Missing,
-                    crate::pool::DecodedFetch::Corrupt => FetchFailure::Corrupt,
-                    _ => FetchFailure::Unavailable,
-                })?,
-        }
+        st.pool.fetch_decoded(group, &seg.message_id).await
     };
-    let start = decoded
-        .part_begin
-        .unwrap_or(1)
-        .checked_sub(1)
-        .ok_or(FetchFailure::Corrupt)?;
-    st.cache.put(&seg.message_id, decoded.data.clone(), start);
+    let decoded = match result {
+        crate::pool::DecodedFetch::Found(article) => article,
+        crate::pool::DecodedFetch::Missing => return Err(FetchFailure::Missing),
+        crate::pool::DecodedFetch::Corrupt => return Err(FetchFailure::Corrupt),
+        crate::pool::DecodedFetch::Unavailable => return Err(FetchFailure::Unavailable),
+    };
+    let start = decoded.part_begin.unwrap_or(1).checked_sub(1).ok_or(FetchFailure::Corrupt)?;
+    st.cache.refresh(&seg.message_id, decoded.data.clone(), start);
     Ok((decoded.data, start))
 }
 
@@ -2265,23 +2171,20 @@ impl StreamGen {
         self.inflight.clear();
     }
 
-    /// Keep LOOKAHEAD segment fetches in flight, never past the last segment the
+    /// Keep bounded segment fetches in flight, never past the last segment the
     /// requested range can touch (one slack segment for =ypart drift).
     fn top_up(&mut self, ext: &Extent, ext_start: u64, ext_end: u64) {
-        let last_vol_off = ext.data_start + (self.end.min(ext_end) - ext_start).saturating_sub(1);
-        let last_needed = ((last_vol_off / ext.part_size.max(1)) as usize + 1)
-            .min(ext.segments.len().saturating_sub(1));
-        let count = if self.state.repair_enabled {
-            let byte_limit = self
-                .probe_budget
-                .as_ref()
+        let last_needed = velvet_core::buffer::last_segment(
+            ext.data_start, self.end.min(ext_end) - ext_start, ext.part_size, ext.segments.len(),
+        );
+        let budget = self.state.buffer_config.enabled.then(|| {
+            self.probe_budget.as_ref()
                 .map(|b| b.load(std::sync::atomic::Ordering::Relaxed))
-                .unwrap_or(self.state.buffer_config.max_memory_bytes as u64 / 4);
-            (byte_limit / (crate::nntp::MAX_ARTICLE_BYTES as u64).max(ext.part_size))
-                .clamp(1, LOOKAHEAD as u64) as usize
-        } else {
-            LOOKAHEAD
-        };
+                .unwrap_or(self.state.buffer_config.max_memory_bytes as u64 / 4)
+        });
+        let count = velvet_core::buffer::in_flight_limit(
+            budget, crate::nntp::MAX_ARTICLE_BYTES as u64, ext.part_size,
+        );
         while self.inflight.len() < count {
             let idx = self.seg_idx + self.inflight.len();
             if idx > last_needed {
@@ -2294,24 +2197,12 @@ impl StreamGen {
             let state = self.state.clone();
             let sid = self.sid.clone();
             let background = self.probe_budget.is_some();
-            let session = self.playback_session.clone();
             self.inflight.push_back(tokio::spawn(async move {
-                let result = fetch_recovering_context(
-                    &state,
-                    &sid,
-                    &group,
-                    &seg,
-                    part_size,
-                    idx,
-                    background,
-                    session.as_deref(),
-                    "ahead",
-                )
-                .await;
+                let result = fetch_article(&state, &group, &seg, part_size, idx, background).await;
                 // Report as soon as a look-ahead task discovers a hole, before
                 // ordered emission (and hence the viewer) reaches that article.
                 if let Err(error) = &result {
-                    if error.confirmed_bad() && !state.repair_enabled {
+                    if error.confirmed_bad() {
                         state.condemn_sid(&sid, error.reason());
                     }
                 }
@@ -2375,56 +2266,6 @@ impl StreamGen {
 
             // Volume-relative offset for the current media position.
             let vol_off = ext.data_start + (self.media_pos - ext_start);
-            if self.state.repair_enabled {
-                if let Some(first) = ext.segments.first() {
-                    let take = ext
-                        .part_size
-                        .min(ext_end - self.media_pos)
-                        .min(self.end - self.media_pos)
-                        .min(4 * 1024 * 1024) as usize;
-                    if let Ok(Some(bytes)) = self
-                        .state
-                        .repair
-                        .read_range(&self.sid, &first.message_id, vol_off, take)
-                        .await
-                    {
-                        if !bytes.is_empty() {
-                            self.abort_inflight();
-                            if let Some(budget) = &self.probe_budget {
-                                if budget
-                                    .fetch_update(
-                                        std::sync::atomic::Ordering::Relaxed,
-                                        std::sync::atomic::Ordering::Relaxed,
-                                        |remaining| remaining.checked_sub(bytes.len() as u64),
-                                    )
-                                    .is_err()
-                                {
-                                    self.media_pos = self.end;
-                                    return Some((
-                                        Err(std::io::Error::other("probe byte limit")),
-                                        self,
-                                    ));
-                                }
-                            }
-                            if let Some(session) = &self.playback_session {
-                                self.state
-                                    .repair
-                                    .served(
-                                        &self.sid,
-                                        &first.message_id,
-                                        vol_off,
-                                        bytes.len(),
-                                        session,
-                                    )
-                                    .await;
-                            }
-                            self.media_pos += bytes.len() as u64;
-                            self.positioned = false;
-                            return Some((Ok(Bytes::from(bytes)), self));
-                        }
-                    }
-                }
-            }
             if !self.positioned && search.is_none() {
                 search = Some((0, ext.segments.len()));
                 self.seg_idx = (vol_off / ext.part_size.max(1))
@@ -2436,93 +2277,27 @@ impl StreamGen {
                 return self.invalid_position();
             }
 
-            let was_cached = self.state.cache.get(&ext.segments[self.seg_idx].message_id).is_some();
-            let fetched = if self.positioned {
-                // Pipelined path: front of the queue IS segment seg_idx.
+            let was_cached = self.state.cache.contains(&ext.segments[self.seg_idx].message_id, self.state.buffer_config.enabled);
+            let pending = if self.positioned {
                 self.top_up(&ext, ext_start, ext_end);
-                match self.inflight.pop_front() {
-                    Some(handle) => match handle.await {
-                        Ok(res) => res,
-                        // Join failure (shouldn't happen) — fall back to a direct fetch.
-                        Err(_) => {
-                            fetch_recovering_context(
-                                &self.state,
-                                &self.sid,
-                                &ext.group,
-                                &ext.segments[self.seg_idx],
-                                ext.part_size,
-                                self.seg_idx,
-                                self.probe_budget.is_some(),
-                                self.playback_session.as_deref(),
-                                if self.probe_budget.is_some() {
-                                    "ahead"
-                                } else {
-                                    "foreground"
-                                },
-                            )
-                            .await
-                        }
-                    },
-                    None => {
-                        fetch_recovering_context(
-                            &self.state,
-                            &self.sid,
-                            &ext.group,
-                            &ext.segments[self.seg_idx],
-                            ext.part_size,
-                            self.seg_idx,
-                            self.probe_budget.is_some(),
-                            self.playback_session.as_deref(),
-                            if self.probe_budget.is_some() {
-                                "ahead"
-                            } else {
-                                "foreground"
-                            },
-                        )
-                        .await
-                    }
-                }
+                self.inflight.pop_front()
             } else {
-                // Positioning: serial adaptive fetch until the exact segment for
-                // media_pos is found (=ypart is ground truth, estimates can drift).
-                fetch_recovering_context(
+                None
+            };
+            let pipelined = match pending {
+                Some(handle) => handle.await.ok(),
+                None => None,
+            };
+            let fetched = match pipelined {
+                Some(result) => result,
+                None => fetch_article(
                     &self.state,
-                    &self.sid,
                     &ext.group,
                     &ext.segments[self.seg_idx],
                     ext.part_size,
                     self.seg_idx,
                     self.probe_budget.is_some(),
-                    self.playback_session.as_deref(),
-                    if self.probe_budget.is_some() {
-                        "ahead"
-                    } else {
-                        "foreground"
-                    },
-                )
-                .await
-            };
-            let fetched = if self.state.repair_enabled && fetched.is_err() {
-                // PAR2 verifies whole original files. Consecutive absent articles
-                // need not have guessable boundaries: read the exact original
-                // file offset required by this HTTP range instead.
-                let id = &ext.segments[self.seg_idx].message_id;
-                let take = ext
-                    .part_size
-                    .min(ext_end - self.media_pos)
-                    .min(self.end - self.media_pos)
-                    .min(4 * 1024 * 1024) as usize;
-                match self
-                    .state
-                    .repair
-                    .read_range(&self.sid, id, vol_off, take)
-                    .await
-                {
-                    Ok(Some(bytes)) if !bytes.is_empty() => Ok((bytes, vol_off)),
-                    _ => fetched,
-                }
-            } else {
-                fetched
+                ).await,
             };
             let (decoded, seg_start) = match fetched {
                 Ok(value) => value,
@@ -2537,7 +2312,7 @@ impl StreamGen {
                         error.reason(),
                         self.media_pos,
                     );
-                    if error.confirmed_bad() && !self.state.repair_enabled {
+                    if error.confirmed_bad() {
                         self.state.condemn_sid(&self.sid, error.reason());
                     }
                     self.state.record_read_failure(
@@ -2647,18 +2422,6 @@ impl StreamGen {
                 }
             }
             let chunk = Bytes::copy_from_slice(&decoded[from..from + take]);
-            if let Some(session) = &self.playback_session {
-                self.state
-                    .repair
-                    .served(
-                        &self.sid,
-                        &ext.segments[self.seg_idx].message_id,
-                        vol_off,
-                        take,
-                        session,
-                    )
-                    .await;
-            }
             self.media_pos += take as u64;
             self.seg_idx += 1;
             return Some((Ok(chunk), self));
@@ -2686,12 +2449,7 @@ fn parse_range(headers: &HeaderMap, total: u64) -> Option<(u64, u64)> {
     Some((start, end.min(total.saturating_sub(1))))
 }
 
-pub fn valid_stream_id(id: &str) -> bool {
-    id.len() == 16
-        && id
-            .bytes()
-            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-}
+pub use velvet_core::playback::valid_stream_id;
 
 /// FNV-1a → hex, for stable stream ids without a hashing dependency.
 fn fnv_hex(bytes: &[u8]) -> String {
@@ -2854,7 +2612,21 @@ mod tests {
             total_size: 500,
             complete,
         });
+        if complete == Some(false) { st.condemn_sid(&sid, "fixture_missing"); }
         sid
+    }
+
+    #[tokio::test]
+    async fn expired_history_reopens_a_resident_layout_for_verification() {
+        let mut st = test_state();
+        let sid = loaded_stream(&st, "expires", Some(false)).await;
+        let entry = st.lookup(&sid).unwrap();
+        assert!(!verify_stream(&st, &sid).await.unwrap());
+        assert_eq!(st.health(&sid).unwrap().status, "incomplete");
+        st.db.lock().unwrap().execute("UPDATE bad_releases SET found_at=1", []).unwrap();
+        st.history = Arc::new(crate::source_history::SourceHistory::load(&st.db));
+        assert_eq!(st.source_readiness(&sid).status, "unverified");
+        assert_eq!(entry.loaded.lock().unwrap().as_ref().unwrap().complete, None);
     }
 
     fn block_release(st: &StreamState, sid: &str) {
@@ -2865,28 +2637,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn manual_release_block_survives_repair_mode_verification_and_restart() {
-        let mut st = test_state();
-        st.repair_enabled = true;
+    async fn manual_release_block_survives_verification_and_restart() {
+        let st = test_state();
         let url = "https://fixture.invalid/blocked.nzb";
         let sid = st.register(url).await;
         block_release(&st, &sid);
-        assert!(st.is_condemned(url), "manual blocks apply even with exact repair enabled");
+        assert!(st.is_condemned(url), "manual blocks always apply");
         st.condemn(&sid, url, "background verifier result");
         assert!(st.is_blocked(&sid), "verification cannot overwrite an owner's block");
-        let mut restored = StreamState::new(Pool::new(&[]), reqwest::Client::new(), st.db.clone());
-        restored.repair_enabled = true;
+        let restored = StreamState::new(Pool::new(&[]), reqwest::Client::new(), st.db.clone());
         assert!(restored.is_condemned(url), "the deliberately ancient manual block must not expire");
         assert!(!restored.is_condemned("https://fixture.invalid/other.nzb"));
     }
 
     #[tokio::test]
     async fn manual_release_block_rejects_already_warmed_urls_and_preparation() {
-        let mut st = test_state();
-        st.repair_enabled = true;
+        let st = test_state();
         let sid = loaded_stream(&st, "manual-warm", Some(true)).await;
         let ids: Vec<_> = (0..5).map(|i| format!("manual-warm-{i}")).collect();
-        for (i, id) in ids.iter().enumerate() { st.cache.put(id, vec![1; 100], i as u64 * 100); }
+        for (i, id) in ids.iter().enumerate() { st.cache.refresh(id, vec![1; 100], i as u64 * 100); }
         *st.lookup(&sid).unwrap().startup.lock().unwrap() = Some(PreparedStartup {
             segments: ids, at: std::time::Instant::now(), fraction: None, full_warm: true, crc_verified: true,
         });
@@ -2976,7 +2745,7 @@ mod tests {
         // Availability becomes known after the resolver initially associates
         // candidates; preparation must consult current evidence, not old rank.
         let ids: Vec<_> = (0..5).map(|index| format!("late-backup-{index}")).collect();
-        for (index, id) in ids.iter().enumerate() { st.cache.put(id, vec![1;100], index as u64 * 100); }
+        for (index, id) in ids.iter().enumerate() { st.cache.refresh(id, vec![1;100], index as u64 * 100); }
         *st.lookup(&backup).unwrap().startup.lock().unwrap() = Some(PreparedStartup {
             segments: ids, at: std::time::Instant::now(), fraction: None, full_warm: false, crc_verified: true,
         });
@@ -3050,6 +2819,7 @@ mod tests {
         let sid = loaded_stream(&st, "lookahead", Some(true)).await;
         let ext = extent("lookahead", 5);
         let mut gen = StreamGen {
+            _entry: st.lookup(&sid).unwrap(),
             playback_session: None,
             probe_budget: None,
             extents: Arc::new(vec![ext.clone()]),
@@ -3099,7 +2869,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod beta_tests {
+mod buffer_tests {
     use super::*;
 
     #[test]
@@ -3115,38 +2885,13 @@ mod beta_tests {
         assert_eq!(requested_playback_session(&headers, None).unwrap().as_deref(), Some("watch-1"));
     }
 
-    fn state(pool: Arc<Pool>) -> (StreamState, std::path::PathBuf) {
-        let path = std::env::temp_dir().join(format!(
-            "velvet-buffer-test-{}-{:x}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+    fn state(pool: Arc<Pool>) -> StreamState {
         let db = crate::db::open(":memory:").unwrap();
         crate::sync::migrate(&db.lock().unwrap()).unwrap();
-        let cfg = crate::repair::RepairConfig {
-            enabled: true,
-            cache_dir: path.to_string_lossy().into_owned(),
-            min_free_bytes: 0,
-            max_job_bytes: 1024 * 1024,
-            max_cache_bytes: 4 * 1024 * 1024,
-            ..Default::default()
-        };
-        (
-            StreamState::with_recovery(
-                pool,
-                reqwest::Client::new(),
-                db,
-                cfg,
-                BufferConfig {
-                    enabled: true,
-                    ..Default::default()
-                },
-                "http://127.0.0.1:1".into(),
-            ),
-            path,
+        StreamState::with_recovery(
+            pool, reqwest::Client::new(), db,
+            BufferConfig { enabled: true, ..Default::default() },
+            "http://127.0.0.1:1".into(),
         )
     }
 
@@ -3161,17 +2906,7 @@ mod beta_tests {
                 })
                 .collect::<Vec<_>>(),
         );
-        let manifest = Arc::new(crate::nzb::Nzb {
-            files: vec![crate::nzb::NzbFile {
-                subject: "fixture.mp4".into(),
-                groups: vec![],
-                segments: segments.as_ref().clone(),
-                total_bytes: 600,
-            }],
-        });
-        st.repair.register(&sid, manifest.clone()).await.unwrap();
         let entry = st.lookup(&sid).unwrap();
-        *entry.manifest.lock().unwrap() = Some(manifest);
         *entry.loaded.lock().unwrap() = Some(Loaded {
             extents: Arc::new(vec![Extent {
                 segments,
@@ -3200,103 +2935,43 @@ mod beta_tests {
     }
 
     #[tokio::test]
-    async fn beta_missing_stat_and_speculative_fetch_do_not_poison_original_resource() {
+    async fn verified_missing_stat_rejects_the_source_without_waiting_for_a_read() {
         let (provider, server) = crate::pool::tests::fake_provider(430).await;
-        let (mut st, path) = state(Pool::new_verified(&[provider], true));
+        let st = state(Pool::new_verified(&[provider], true));
+        let (sid, entry) = loaded(&st).await;
+        assert!(!verify_stream(&st, &sid).await.unwrap());
+        assert_eq!(st.health(&sid).unwrap().status, "incomplete");
+        assert!(st.is_condemned(&entry.nzb_url));
+        let response = serve(State(st), Path(sid), HeaderMap::new()).await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn foreground_failure_is_attributed_once_to_the_viewer() {
+        let mut st = state(Pool::new_verified(&[], true));
         let analytics = crate::db::open(":memory:").unwrap();
         st.set_recovery_recorder(Recorder::new(analytics.clone()).unwrap());
         let (sid, entry) = loaded(&st).await;
-        assert!(verify_stream(&st, &sid).await.unwrap());
-        assert_ne!(st.health(&sid).unwrap().status, "incomplete");
-        let segment = entry.loaded.lock().unwrap().as_ref().unwrap().extents[0].segments[2].clone();
-        assert!(fetch_recovering(&st, &sid, "", &segment, 100, 2, true)
-            .await
-            .is_err());
-        assert_ne!(st.health(&sid).unwrap().status, "incomplete");
-        assert_eq!(
-            st.db
-                .lock()
-                .unwrap()
-                .query_row("SELECT count(*) FROM bad_releases", [], |r| r
-                    .get::<_, u64>(0))
-                .unwrap(),
-            0
-        );
-        for _ in 0..100 {
-            if analytics
-                .lock()
-                .unwrap()
-                .query_row(
-                    "SELECT count(*) FROM recovery_events WHERE kind='repair_job'",
-                    [],
-                    |r| r.get::<_, i64>(0),
-                )
-                .unwrap()
-                == 1
-            {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        assert_eq!(
-            analytics
-                .lock()
-                .unwrap()
-                .query_row(
-                    "SELECT count(*) FROM recovery_events WHERE kind='stream_read_failed'",
-                    [],
-                    |r| r.get::<_, i64>(0)
-                )
-                .unwrap(),
-            0,
-            "speculative repair failure is not a viewer failure"
-        );
         let mut headers = HeaderMap::new();
         headers.insert("x-velvet-playback-session", "watch-a".parse().unwrap());
         for _ in 0..3 {
             let response = serve(State(st.clone()), Path(sid.clone()), headers.clone()).await;
-            assert!(axum::body::to_bytes(response.into_body(), 1024)
-                .await
-                .is_err());
+            assert!(axum::body::to_bytes(response.into_body(), 1024).await.is_err());
         }
+        assert!(!st.is_condemned(&entry.nzb_url), "outages must remain retryable");
+        let count = || analytics.lock().unwrap().query_row(
+            "SELECT count(*) FROM recovery_events WHERE kind='stream_read_failed'", [], |r| r.get::<_, i64>(0),
+        ).unwrap();
         for _ in 0..100 {
-            if analytics
-                .lock()
-                .unwrap()
-                .query_row(
-                    "SELECT count(*) FROM recovery_events WHERE kind='stream_read_failed'",
-                    [],
-                    |r| r.get::<_, i64>(0),
-                )
-                .unwrap()
-                == 1
-            {
-                break;
-            }
+            if count() == 1 { break; }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        assert_eq!(
-            analytics
-                .lock()
-                .unwrap()
-                .query_row(
-                    "SELECT count(*) FROM recovery_events WHERE kind='stream_read_failed'",
-                    [],
-                    |r| r.get::<_, i64>(0)
-                )
-                .unwrap(),
-            1,
-            "retry requests cannot multiply the same watch/source failure"
-        );
-        st.repair.cancel(&sid).await;
-        drop(entry);
-        drop(st);
-        server.abort();
-        let _ = std::fs::remove_dir_all(path);
+        assert_eq!(count(), 1);
     }
 
     #[tokio::test]
-    async fn verified_provider_fallback_and_disk_reuse_keep_one_http_resource_byte_exact() {
+    async fn verified_provider_fallback_and_memory_reuse_keep_one_http_resource_byte_exact() {
         let original: Vec<u8> = (0..=255).cycle().take(500).collect();
         let bodies = original
             .chunks(100)
@@ -3310,7 +2985,7 @@ mod beta_tests {
             .collect();
         let (bad, bad_server) = crate::pool::tests::fake_provider(223).await;
         let (good, good_server) = crate::pool::verified_fixtures::provider(bodies).await;
-        let (mut st, path) = state(Pool::new_verified(&[bad, good], true));
+        let mut st = state(Pool::new_verified(&[bad, good], true));
         let analytics = crate::db::open(":memory:").unwrap();
         st.set_recovery_recorder(Recorder::new(analytics.clone()).unwrap());
         let (sid, entry) = loaded(&st).await;
@@ -3325,9 +3000,7 @@ mod beta_tests {
                 .as_ref(),
             original
         );
-        // Evict the memory tier and make network impossible. The same URL still
-        // serves verified ordinary bytes persisted by the first read.
-        st.cache = SegCache::new(1024);
+        // The checksummed memory tier serves repeated seeks without disk or network.
         st.pool = Pool::new_verified(&[], true);
         let response = serve(State(st.clone()), Path(sid.clone()), HeaderMap::new()).await;
         assert_eq!(
@@ -3338,100 +3011,57 @@ mod beta_tests {
             original
         );
         assert_ne!(st.health(&sid).unwrap().status, "incomplete");
-        // Seeks in one watch cannot double the benefit; a second simultaneous
-        // watch receives a separate association but does not repeat server work.
-        for session in ["watch-a", "watch-a", "watch-b"] {
-            headers.insert("x-velvet-playback-session", session.parse().unwrap());
-            let response = serve(State(st.clone()), Path(sid.clone()), headers.clone()).await;
-            assert_eq!(
-                axum::body::to_bytes(response.into_body(), 1024)
-                    .await
-                    .unwrap()
-                    .as_ref(),
-                original
-            );
-        }
-        for _ in 0..100 {
-            let count: i64 = analytics
-                .lock()
-                .unwrap()
-                .query_row(
-                    "SELECT count(*) FROM recovery_events WHERE kind='provider_rescue_read'",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            if count == 10 {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        {
-            let c = analytics.lock().unwrap();
-            let count = |kind: &str| {
-                c.query_row(
-                    "SELECT count(*) FROM recovery_events WHERE kind=?1",
-                    [kind],
-                    |r| r.get::<_, i64>(0),
-                )
-                .unwrap()
-            };
-            assert_eq!(count("provider_rescue"), 5);
-            assert_eq!(count("provider_rescue_read"), 10);
-            assert_eq!(count("stream_session"), 2);
-            assert_eq!(count("repaired_read"), 0);
-        }
-        st.repair.cancel(&sid).await;
+        assert!(st.cache.verified_end("part-0", 0).is_some());
+        st.cache = SegCache::new(1024);
+        let response = serve(State(st.clone()), Path(sid), headers).await;
+        assert!(axum::body::to_bytes(response.into_body(), 1024).await.is_err(),
+                "after memory eviction there must be no implicit disk recovery");
         drop(entry);
-        drop(st);
         bad_server.abort();
         good_server.abort();
-        let _ = std::fs::remove_dir_all(path);
     }
 
     #[tokio::test]
     async fn packet_timestamps_require_contiguous_tracks_and_resident_verified_bytes() {
-        let (st, path) = state(Pool::new_verified(&[], true));
-        let (sid, entry) = loaded(&st).await;
+        let st = state(Pool::new_verified(&[], true));
+        let (_sid, entry) = loaded(&st).await;
         for i in 0..5 {
-            st.cache.put(&format!("part-{i}"), vec![1; 100], i * 100);
+            st.cache.refresh(&format!("part-{i}"), vec![1; 100], i * 100);
         }
         let packets: Vec<_> = (0..10).map(|i| serde_json::json!({"stream_index":0,"pos":(i * 50).to_string(),"size":"50","pts_time":i.to_string(),"duration_time":"1"})).collect();
         let mut index =
             serde_json::json!({"streams":[{"index":0,"codec_type":"video"}],"packets":packets});
         let window = st
-            .verified_packet_window(&entry, &index, 0.0, 10.0, &std::collections::HashSet::new())
+            .verified_packet_window(&entry, &index, 0.0, 10.0)
             .unwrap();
         assert_eq!((window.from, window.through), (0.0, 10.0));
         index["packets"][4]["pts_time"] = "40".into();
         assert!(st
-            .verified_packet_window(&entry, &index, 0.0, 10.0, &std::collections::HashSet::new())
+            .verified_packet_window(&entry, &index, 0.0, 10.0)
             .is_err());
         index["packets"][4]["pts_time"] = "4".into();
         st.cache.inner.lock().unwrap().map.remove("part-2");
         assert_eq!(
-            st.verified_packet_window(&entry, &index, 0.0, 10.0, &std::collections::HashSet::new())
+            st.verified_packet_window(&entry, &index, 0.0, 10.0)
                 .err(),
             Some("verified-bytes-evicted")
         );
-        st.repair.cancel(&sid).await;
         drop(entry);
         drop(st);
-        let _ = std::fs::remove_dir_all(path);
     }
 
     #[tokio::test]
-    async fn repaired_file_coverage_must_be_revalidated_before_reporting_seconds() {
-        let (st, path) = state(Pool::new_verified(&[], true));
+    async fn cache_coverage_must_be_revalidated_before_reporting_seconds() {
+        let st = state(Pool::new_verified(&[], true));
         let (sid, entry) = loaded(&st).await;
         let packets: Vec<_> = (0..10).map(|i| serde_json::json!({"stream_index":0,"pos":(i * 50).to_string(),"size":"50","pts_time":i.to_string(),"duration_time":"1"})).collect();
         let index =
             serde_json::json!({"streams":[{"index":0,"codec_type":"video"}],"packets":packets});
-        let proof = std::collections::HashSet::from(["part-0".to_owned()]);
-        let window = st
-            .verified_packet_window(&entry, &index, 0.0, 10.0, &proof)
-            .unwrap();
-        assert!(window.segments.is_empty());
+        for i in 0..5 {
+            st.cache.refresh(&format!("part-{i}"), vec![1; 100], i * 100);
+        }
+        let window = st.verified_packet_window(&entry, &index, 0.0, 10.0).unwrap();
+        assert_eq!(window.segments.len(), 5);
         {
             let mut buffer = entry.buffer.lock().unwrap();
             buffer.current_session = "viewer".into();
@@ -3445,12 +3075,11 @@ mod beta_tests {
             buffer.verified = Some(window);
         }
         assert_eq!(
-            st.buffer_health_for(&entry, Some("viewer"), &proof)
+            st.buffer_health_for(&entry, Some("viewer"))
                 .verified_ahead_seconds,
             Some(10.0)
         );
-        // The cached window alone is not a proof. The HTTP health endpoint
-        // asynchronously checks the actual immutable repaired file, now absent.
+        st.cache.inner.lock().unwrap().map.remove("part-2");
         let response = health(
             State(st.clone()),
             Path(sid.clone()),
@@ -3464,15 +3093,13 @@ mod beta_tests {
         )
         .unwrap();
         assert!(value["exactRecovery"]["verifiedAheadSeconds"].is_null());
-        st.repair.cancel(&sid).await;
         drop(entry);
         drop(st);
-        let _ = std::fs::remove_dir_all(path);
     }
 
     #[tokio::test]
     async fn independent_viewer_and_stale_stop_do_not_cancel_active_probe() {
-        let (st, path) = state(Pool::new_verified(&[], true));
+        let st = state(Pool::new_verified(&[], true));
         let (sid, entry) = loaded(&st).await;
         let task = tokio::spawn(std::future::pending::<()>());
         let abort = task.abort_handle();
@@ -3503,16 +3130,9 @@ mod beta_tests {
         let mut stop = point("second", 1);
         stop.stopped = true;
         st.playback_update(&sid, stop).await.unwrap();
-        assert!(st.repair.status(&sid).await.is_none());
-        ensure_loaded(st.clone(), entry.clone()).await.unwrap();
-        assert!(
-            st.repair.status(&sid).await.is_some(),
-            "resuming a cached layout re-registers exact repair metadata"
-        );
-        st.repair.cancel(&sid).await;
+        assert_eq!(st.buffer_health(&entry).status, "idle");
         drop(entry);
         drop(st);
-        let _ = std::fs::remove_dir_all(path);
     }
 }
 

@@ -11,6 +11,65 @@ import kotlinx.coroutines.withTimeoutOrNull
 import tv.velvet.data.model.SourceReadiness
 import tv.velvet.data.model.StreamOption
 
+private const val READINESS_LIFETIME_MS = 5_000L
+internal const val FAST_FALLBACK_WAIT_MS = 450L
+
+private fun StreamOption.freshReadiness(nowMs: Long) =
+    sourceReadiness?.takeIf { nowMs - readinessObservedAtMs in 0..READINESS_LIFETIME_MS }
+
+/** Carry the server's snapshot to the next attempt without extending a cached hint's age. */
+internal fun StreamOption.withObservedReadiness(
+    snapshot: Map<String, SourceReadiness>,
+    observedAtMs: Long,
+): StreamOption {
+    val result = snapshot[url]
+    if (result != null && result === sourceReadiness) return this
+    // Failure to poll is not evidence that an unavailable source has recovered.
+    if (result == null && sourceReadiness?.status == "unavailable") return this
+    return copy(sourceReadiness = result, readinessObservedAtMs = if (result == null) 0 else observedAtMs)
+}
+
+/** Filter again at the deadline, since the user or display can change during startup. */
+internal fun hasStartupAlternative(
+    streams: List<StreamOption>,
+    currentUrl: String?,
+    attempted: Set<String>,
+    verdictRank: (StreamOption) -> Int,
+    selectable: (StreamOption) -> Boolean,
+): Boolean = streams.any { candidate ->
+    candidate.url.isNotBlank() && candidate.url != currentUrl && candidate.url !in attempted &&
+        candidate.sourceReadiness?.status != "unavailable" && verdictRank(candidate) != 2 && selectable(candidate)
+}
+
+/** Only an opening verified recently enough to remain warm may avoid a new poll. */
+internal suspend fun fallbackReadiness(
+    remaining: List<StreamOption>,
+    nowMs: Long,
+    fastStartup: Boolean,
+    verdictRank: (StreamOption) -> Int,
+    refresh: suspend (Long) -> Map<String, SourceReadiness>,
+): Map<String, SourceReadiness> {
+    if (remaining.isEmpty()) return emptyMap()
+    // Keep negative evidence until a new server result supersedes it. Neither
+    // a partial refresh nor a fresh ready neighbour can revive another release.
+    val unavailable = remaining.mapNotNull { stream ->
+        stream.sourceReadiness?.takeIf { it.status == "unavailable" }?.let { stream.url to it }
+    }.toMap()
+    if (fastStartup) {
+        val cached = remaining.mapNotNull { stream ->
+            stream.freshReadiness(nowMs)?.let { stream.url to it }
+        }.toMap()
+        if (remaining.any { cached[it.url]?.status == "ready" && verdictRank(it) != 2 }) {
+            return unavailable + cached
+        }
+    }
+    // Give the inner poll a short margin to return any partial results.
+    val updates = if (fastStartup) withTimeoutOrNull(FAST_FALLBACK_WAIT_MS) {
+        refresh(FAST_FALLBACK_WAIT_MS - 50L)
+    }.orEmpty() else refresh(2_000L)
+    return unavailable + updates
+}
+
 /** Cached server metadata only: this never opens media or starts a byte probe. */
 internal suspend fun startupReadinessSnapshot(
     streams: List<StreamOption>,
@@ -21,8 +80,7 @@ internal suspend fun startupReadinessSnapshot(
 ): Map<String, SourceReadiness> {
     val results = ConcurrentHashMap<String, SourceReadiness>()
     if (!forceRefresh) streams.forEach { stream ->
-        val age = nowMs - stream.readinessObservedAtMs
-        stream.sourceReadiness?.takeIf { age in 0..5_000 }?.let { results[stream.url] = it }
+        stream.freshReadiness(nowMs)?.let { results[stream.url] = it }
     }
     val requested = streams.filterNot { results.containsKey(it.url) }
         // A previously ready source can sit far below many unusable remuxes.
@@ -64,7 +122,8 @@ internal suspend fun awaitStartupReadiness(
         while (latest.values.none { it.status == "ready" } &&
             streams.any { latest[it.url]?.status != "unavailable" }) {
             delay(200)
-            latest = snapshot(true)
+            val fresh = snapshot(true)
+            latest = latest.filterValues { it.status == "unavailable" } + fresh
         }
     }
     return latest

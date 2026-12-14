@@ -194,11 +194,9 @@ final class SportsWebPlayer: NSObject, ObservableObject, WKNavigationDelegate, W
                 startupPhase("helper-ready")
                 startupFrames.append(state.frameInfo)
                 let remaining = max(0, Int((49 - (ProcessInfo.processInfo.systemUptime - loadStartedAt)) * 1000))
-                web.evaluateJavaScript(SportsPlaybackStartup.beginScript(remainingMilliseconds: remaining), in: state.frameInfo,
-                    in: SportsPlaybackStartup.world, completionHandler: nil)
+                VelvetRunScript(web, SportsPlaybackStartup.beginScript(remainingMilliseconds: remaining), state.frameInfo, SportsPlaybackStartup.world)
             }
-            else { web.evaluateJavaScript(SportsPlaybackStartup.cancelScript, in: state.frameInfo,
-                                          in: SportsPlaybackStartup.world, completionHandler: nil) }
+            else { VelvetRunScript(web, SportsPlaybackStartup.cancelScript, state.frameInfo, SportsPlaybackStartup.world) }
         } else if value == "playing" && loading {
             startupPhase("first-video")
             // A decoded picture and advancing time, not a page load or ad-click,
@@ -228,8 +226,7 @@ final class SportsWebPlayer: NSObject, ObservableObject, WKNavigationDelegate, W
         startupTask = nil
         if let web = webView {
             for frame in startupFrames {
-                web.evaluateJavaScript(SportsPlaybackStartup.cancelScript, in: frame,
-                    in: SportsPlaybackStartup.world, completionHandler: nil)
+                VelvetRunScript(web, SportsPlaybackStartup.cancelScript, frame, SportsPlaybackStartup.world)
             }
         }
         startupFrames.removeAll()

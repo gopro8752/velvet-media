@@ -171,7 +171,7 @@ sub onTelemetryResult(event as object)
     m.telemetryTask.UnobserveField("result")
     m.telemetryTask = invalid
     ' No UI error, retry storm, or playback failure on an older/offline backend.
-    ' The next cumulative heartbeat repairs an ordinary transient loss.
+    ' A later cumulative heartbeat covers an ordinary transient loss.
     drainTelemetry()
 end sub
 
@@ -185,7 +185,7 @@ sub resetTelemetryBackend()
     m.telemetryPending = []
 end sub
 
-' Position heartbeats bind the watch to verified read-ahead and exact repair.
+' Position heartbeats tell the server which window to check ahead of playback.
 ' No speculative buffer-time estimate is sent when Roku cannot expose one.
 sub recoveryHeartbeat(stopped = false as boolean)
     if m.telemetry = invalid or m.isLive then return

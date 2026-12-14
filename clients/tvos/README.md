@@ -16,7 +16,7 @@ This is the first Apple TV release. It is tested in the Apple TV simulator; phys
 - Movie/episode playback with resume, ±10-second seek, previous/play/next controls, source selection, audio tracks, subtitles, and autoplay. Back closes an open options panel; otherwise it leaves playback and saves your position.
 - Send to TV from the iPhone player. Open Velvet on Apple TV, use the same backend with sync enabled, and select a profile. Find the receiver name in Settings. The TV starts the phone’s exact release and reports success once playback advances at the requested position.
 - Block the current release group for a show or the exact release for a movie, then continue through another source. Blocks are stored on this device.
-- Shared recovery, look-ahead heartbeats, and admin playback reporting. Repair remains best-effort; the client cannot guarantee seamless recovery of every incomplete release.
+- Shared source history, look-ahead heartbeats and admin playback reporting. Playback can be interrupted if an incomplete release needs a source switch.
 - A timeline Live TV guide with search, profile favorites, program information, and channel switching.
 - A Live Sports catalog and native playback through the backend's existing sports bridge. See the requirements below.
 
@@ -28,9 +28,10 @@ Choose a profile to start watching. Hold **Select** on its tile to rename or del
 
 ## Build and run in Simulator
 
-Install Xcode 27 or newer with the tvOS SDK and a tvOS simulator runtime, plus [XcodeGen](https://github.com/yonaskolb/XcodeGen). From this directory:
+Install Rust with rustup for [Velvet Core](../../backend/core/README.md). The tvOS simulator requires Apple Silicon. Install Xcode 27 or newer with the tvOS SDK and a tvOS simulator runtime, plus [XcodeGen](https://github.com/yonaskolb/XcodeGen). From this directory:
 
 ```sh
+rustup target add aarch64-apple-tvos aarch64-apple-tvos-sim
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 xcodegen generate
 xcodebuild -project VelvetTV.xcodeproj -scheme VelvetTV \

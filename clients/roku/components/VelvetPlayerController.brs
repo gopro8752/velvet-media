@@ -292,10 +292,11 @@ sub openSourcePicker(page as integer)
     items = []
     for i = 0 to m.streams.Count() - 1
         display = VStreamDisplay(m.streams[i], i)
+        if VStartupStatus(m.streams[i]) = "unavailable" then display.subtitle = VJoinDetail("Unavailable", display.subtitle)
         items.Push({id: "source:" + VStr(i), label: display.label, subtitle: display.subtitle, selected: i = m.sourceIndex, enabled: true})
     end for
     m.playerMenuPage = "streams"
-    subtitle = VStr(items.Count()) + " available · switches at your current position"
+    subtitle = VStr(items.Count()) + " sources · switches at your current position"
     if m.playerAlternativesPending then subtitle = "Finding more streams… Your current stream keeps playing."
     m.playerMenu = {title: "Streams", subtitle: subtitle, items: items, emptyMessage: "No compatible streams are available."}
     publishPlayer()
@@ -368,7 +369,8 @@ sub handlePlayerMenu(id as string)
                 tuneChannel(m.playChannel)
             end if
         else if m.streams.Count() > 0
-            playCurrentStream()
+            m.attemptedSources = {}
+            beginStartupSelection(false)
         else
             startPlayback(m.playItem, m.inQueue)
         end if
@@ -389,7 +391,8 @@ sub handlePlayerMenu(id as string)
         if not m.playing and m.streams.Count() > 0
             closePlayerMenu()
             m.formatRetry = false
-            playCurrentStream()
+            m.attemptedSources = {}
+            beginStartupSelection(false)
         else
             openPlayerOptions()
         end if
@@ -549,7 +552,7 @@ sub blockCurrentRelease()
     if m.streams.Count() = 0
         playbackFailure("This show's remaining releases are blocked or unavailable. Reset blocked releases in playback options to try them again.")
     else
-        playCurrentStream()
+        beginStartupSelection(false)
         playerNotice("Release blocked for this show")
     end if
 end sub

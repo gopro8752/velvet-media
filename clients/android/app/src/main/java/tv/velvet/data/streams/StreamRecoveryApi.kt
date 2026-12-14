@@ -11,7 +11,6 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.SerialName
 import kotlinx.serialization.json.Json
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -47,16 +46,10 @@ import kotlin.math.abs
         updatedAgoSeconds?.let { it.isFinite() && it >= 0.0 && it <= 8.0 } == true
 }
 
-@Serializable data class ExactRepairState(
-    val phase: String = "idle",
-    @SerialName("charged_download_bytes") val chargedDownloadBytes: Long = 0,
-)
-
 @Serializable data class StreamHealth(
     val status: String = "unverified",
     val recovery: RecoveryState = RecoveryState(),
     val exactRecovery: ExactRecoveryState? = null,
-    val repair: ExactRepairState? = null,
     val startup: SourceReadiness? = null,
 )
 

@@ -69,22 +69,7 @@ async fn imdb_meta(
     Some((title, year))
 }
 
-/// Make a title safe as a newznab `q=`: "&"→"and", punctuation→spaces,
-/// collapsed, lowercased — "HIS & HERS" → "his and hers".
-fn sanitize_query(title: &str) -> String {
-    let mut out = String::with_capacity(title.len() + 8);
-    let mut last_space = true;
-    for c in title.to_lowercase().replace('&', " and ").chars() {
-        if c.is_ascii_alphanumeric() {
-            out.push(c);
-            last_space = false;
-        } else if !last_space {
-            out.push(' ');
-            last_space = true;
-        }
-    }
-    out.trim_end().to_string()
-}
+use velvet_core::episode::{canonical_series_title, episode_number, sanitize_query, series_episode_identity, series_release_matches};
 
 async fn fetch_results(
     client: &reqwest::Client,
@@ -277,69 +262,11 @@ fn matching_series_results(
     }).collect()
 }
 
-fn canonical_series_title(title: &str) -> String {
-    title.to_lowercase().replace('&', "and").chars().filter(|c| c.is_alphanumeric()).collect()
-}
-
-fn series_release_matches(release: &str, title: &str, year: Option<&str>, season: u32, episode: u32) -> bool {
-    let expected = canonical_series_title(title);
-    if expected.is_empty() { return false; }
-    let Some((mut prefix, release_season, release_episode)) = series_episode_identity(release) else { return false; };
-    if (release_season, release_episode) != (season, episode) { return false; }
-    // Scene/uploader tags sometimes precede the actual show name.
-    while let Some(rest) = prefix.strip_prefix('[') {
-        let Some(end) = rest.find(']') else { break; };
-        prefix = rest[end + 1..].trim_start_matches(|c: char| !c.is_alphanumeric() && c != '[');
-    }
-    if canonical_series_title(prefix) == expected { return true; }
-    // A release may disambiguate reboots by the show's first-air year.
-    // Only remove this suffix after trying the full title (e.g. "1883").
-    let words = sanitize_query(prefix);
-    if let Some((name, release_year)) = words.rsplit_once(' ') {
-        if release_year.len() == 4 && release_year.bytes().all(|b| b.is_ascii_digit()) {
-            return canonical_series_title(name) == expected && year == Some(release_year);
-        }
-    }
-    false
-}
-
-fn series_episode_identity(release: &str) -> Option<(&str, u32, u32)> {
-    let lower = release.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    for start in 0..bytes.len() {
-        if start > 0 && bytes[start - 1].is_ascii_alphanumeric() { continue; }
-        let mut pos = start;
-        let prefixed = bytes[pos] == b's';
-        if prefixed { pos += 1; }
-        let Some(release_season) = episode_number(bytes, &mut pos) else { continue; };
-        if prefixed {
-            while bytes.get(pos).is_some_and(|b| matches!(b, b' ' | b'.' | b'_' | b'-')) { pos += 1; }
-        }
-        let separator = if prefixed { b'e' } else { b'x' };
-        if bytes.get(pos) != Some(&separator) { continue; }
-        pos += 1;
-        let Some(release_episode) = episode_number(bytes, &mut pos) else { continue; };
-        if bytes.get(pos).is_some_and(u8::is_ascii_alphanumeric) { continue; }
-        return Some((release[..start].trim(), release_season, release_episode));
-    }
-    None
-}
-
 fn normalized_imdb(value: &str) -> Option<String> {
     let digits = value.trim().strip_prefix("tt").unwrap_or(value.trim());
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) { return None; }
     let digits = digits.trim_start_matches('0');
     (!digits.is_empty()).then(|| digits.to_string())
-}
-
-fn episode_number(bytes: &[u8], pos: &mut usize) -> Option<u32> {
-    let start = *pos;
-    let mut value = 0u32;
-    while let Some(digit) = bytes.get(*pos).filter(|b| b.is_ascii_digit()) {
-        value = value.checked_mul(10)?.checked_add((digit - b'0') as u32)?;
-        *pos += 1;
-    }
-    (*pos > start).then_some(value)
 }
 
 /// TMDB id → (title, year), for shows so new they have NO imdb/tvdb mapping
@@ -575,19 +502,20 @@ async fn streams(
     //   4. dynamic range           (Dolby Vision > HDR10+ > HDR10/HDR > SDR)
     //   5. audio                   (TrueHD Atmos > DTS-X > TrueHD > DTS-HD MA > …)
     //   6. size                    (within the same tier, bigger ≈ higher bitrate)
-    results.sort_by(|a, b| crate::release::cmp_streams(&a.title, a.size, &b.title, b.size));
+    results.sort_by_cached_key(|r| crate::release::sort_key(&r.title, r.size));
 
     // De-dupe by title, register each NZB, and shape as Stremio streams. The raw
     // release title still rides through so the app's own tag parse + 3D badge apply.
     let mut seen = std::collections::HashSet::new();
-    results.retain(|r| !st.stream.is_condemned(&r.nzb_url) && seen.insert(r.title.clone()));
+    let blocked = st.stream.owner_blocks();
+    results.retain(|r| !st.stream.skip_source(&r.nzb_url, &blocked) && seen.insert(r.title.clone()));
     let urls: Vec<_> = results.iter().map(|r| r.nzb_url.as_str()).collect();
     let ids = st.stream.register_many(&urls);
     let mut ranked = Vec::with_capacity(ids.len());
     let mut warm_candidates = Vec::with_capacity(ids.len());
     for (r, stream_id) in results.into_iter().zip(ids) {
         warm_candidates.push(crate::warm::WarmCandidate { sid: stream_id.clone(), title: r.title.clone(), size: r.size });
-        let readiness = st.stream.source_readiness(&stream_id);
+        let readiness = st.stream.readiness_with_blocks(&stream_id, &blocked);
         let url = format!("{base}/stream/{stream_id}");
         let quality = crate::release::quality(&r.title).unwrap_or("");
         let item = json!({
@@ -609,7 +537,7 @@ async fn streams(
     ranked.sort_by_key(|entry| entry.0);
     let (all_sids, out): (Vec<_>, Vec<_>) = ranked.into_iter()
         .map(|(_, sid, item)| (sid, item)).unzip();
-    st.stream.set_recovery_candidates(&all_sids);
+    st.stream.associate_candidates(&all_sids, &blocked);
     crate::warm::spawn_warm_streams(st.stream.clone(), warm_candidates);
 
     tracing::info!(

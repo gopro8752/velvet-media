@@ -1,5 +1,4 @@
-//! Fixtures are independent of the beta repair engine, so the authenticated
-//! report/proxy can be tested unchanged in the stable backend backport.
+//! Synthetic playback sessions, source checks and authenticated proxy tests.
 use super::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -13,6 +12,11 @@ fn fixture() -> Connection {
     c.execute(
         "INSERT INTO recovery_metrics_meta VALUES('collected_at',?1)",
         [NOW - DAY / 2],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO recovery_metrics_meta VALUES('sources_collected_at',?1)",
+        [NOW - DAY / 4],
     )
     .unwrap();
     c
@@ -153,87 +157,114 @@ fn reporting_period_uses_usage_deltas_instead_of_lifetime_counters() {
 }
 
 #[test]
-fn shared_repair_counts_server_work_once_and_delivered_watch_benefits_separately() {
+fn source_history_counts_distinct_releases_even_across_multiple_watches() {
     let c = fixture();
     watch(&c, "a", "Episode", 60_000, 0, true);
-    watch(&c, "b", "Episode", 60_000, 0, true);
+    watch(&c, "b", "Episode", 60_000, 2, true);
     event(
         &c,
-        "start-shared",
-        "repair_job_started",
-        Some("shared"),
+        "rejected",
+        "source_rejected",
         None,
-        json!({}),
+        None,
+        json!({"reason":"article_missing"}),
     );
     event(
         &c,
-        "done-shared",
-        "repair_job",
-        Some("shared"),
+        "again",
+        "source_rejected",
         None,
-        json!({"outcome":"success","recoveredBytes":128,"chargedDownloadBytes":1024,"durationMs":100}),
+        None,
+        json!({"reason":"article_missing"}),
     );
     event(
         &c,
-        "served-a",
-        "repaired_read",
-        Some("shared"),
+        "discovery",
+        "source_skipped",
+        None,
+        None,
+        json!({"reason":"known_bad"}),
+    );
+    event(
+        &c,
+        "skipped-a",
+        "source_skipped",
+        None,
         Some("a"),
-        json!({"outcome":"delivered"}),
+        json!({"reason":"known_bad"}),
     );
     event(
         &c,
-        "served-b",
-        "repaired_read",
-        Some("shared"),
+        "skipped-b",
+        "source_skipped",
+        None,
         Some("b"),
-        json!({"outcome":"delivered"}),
+        json!({"reason":"known_bad"}),
     );
-    let shared = report(&c, 1, NOW).unwrap();
-    assert_eq!(shared["summary"]["par2Jobs"], 1);
-    assert_eq!(shared["summary"]["par2Succeeded"], 1);
-    assert_eq!(shared["summary"]["playbacksUsingRepairedBytes"], 2);
-    assert_eq!(shared["summary"]["par2RecoveredBytes"], 128);
-    assert_eq!(shared["summary"]["preparedOnlyJobs"], 0);
+    event(
+        &c,
+        "read-b",
+        "stream_read_failed",
+        None,
+        Some("b"),
+        json!({"reason":"https://private.invalid"}),
+    );
+    event(
+        &c,
+        "legacy",
+        "repair_job",
+        Some("old"),
+        Some("a"),
+        json!({"outcome":"success"}),
+    );
+    let result = report(&c, 1, NOW).unwrap();
+    let s = &result["summary"];
+    assert_eq!(s["sourcesRejected"], 1);
+    assert_eq!(s["sourcesSkipped"], 1);
+    assert_eq!(s["sessionsWithSkips"], 2);
+    assert_eq!(s["sessionsWithFailedReads"], 1);
+    assert_eq!(s["failedViewerReads"], 1);
+    assert_eq!(s["sourceSwitches"], 2);
+    assert_eq!(result["daily"][0]["sourcesSkipped"], 1);
     assert_eq!(
-        shared["titles"][0]["par2Succeeded"], 1,
-        "shared job is not multiplied by its two watch associations"
+        result["reasons"],
+        json!([{"reason":"article_missing","count":1}])
     );
-    assert_eq!(shared["titles"][0]["playbacksUsingRepairedBytes"], 2);
-    for session in shared["sessions"].as_array().unwrap() {
-        assert_eq!(session["usedRepairedBytes"], true);
-        assert!(session["events"]
+    let sessions = result["sessions"].as_array().unwrap();
+    assert_eq!(
+        sessions.iter().find(|s| s["id"] == "a").unwrap()["events"]
             .as_array()
             .unwrap()
-            .iter()
-            .any(|e| e["type"] == "par2_succeeded"));
+            .len(),
+        1
+    );
+    for forbidden in ["repair_job", "par2", "private.invalid", "streamId"] {
+        assert!(!result.to_string().contains(forbidden));
     }
-    // Successful speculative work that never enters a viewer response remains
-    // prepared-only, while a speculative failure is never a viewer failure.
-    event(
-        &c,
-        "prepared",
-        "repair_job",
-        Some("prepared"),
-        None,
-        json!({"outcome":"success","recoveredBytes":256}),
-    );
-    event(
-        &c,
-        "spec-failed",
-        "repair_job",
-        Some("failed"),
-        None,
-        json!({"outcome":"failed","reason":"no_parity"}),
-    );
-    let all = report(&c, 1, NOW).unwrap();
-    assert_eq!(all["summary"]["par2Jobs"], 3);
-    assert_eq!(all["summary"]["par2Succeeded"], 2);
-    assert_eq!(all["summary"]["par2Failed"], 1);
-    assert_eq!(all["summary"]["failedViewerReads"], 0);
-    assert_eq!(all["summary"]["preparedOnlyJobs"], 1);
-    assert_eq!(all["summary"]["playbacksUsingRepairedBytes"], 2);
-    assert_eq!(all["reasons"][0]["reason"], "no_parity");
+    let historic: i64 = c
+        .query_row(
+            "SELECT count(*) FROM recovery_events WHERE kind='repair_job'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(historic, 1);
+}
+
+#[test]
+fn older_playback_history_is_usable_without_backfilled_source_metrics() {
+    let c = fixture();
+    watch(&c, "a", "Episode", 60_000, 1, true);
+    c.execute(
+        "DELETE FROM recovery_metrics_meta WHERE key='sources_collected_at'",
+        [],
+    )
+    .unwrap();
+    let result = report(&c, 1, NOW).unwrap();
+    assert_eq!(result["summary"]["watches"], 1);
+    assert_eq!(result["summary"]["sourceSwitches"], 1);
+    assert!(result["summary"]["sourcesSkipped"].is_null());
+    assert!(result["daily"][0]["sourcesRejected"].is_null());
 }
 
 #[test]
@@ -244,7 +275,8 @@ fn empty_reporting_is_unknown_for_averages_and_marks_days_before_collection_unob
     assert!(r["summary"]["avgSwitchesPerWatch"].is_null());
     assert!(r["summary"]["bufferRatioPct"].is_null());
     assert!(r["summary"]["startupP50Ms"].is_null());
-    assert!(r["summary"]["repairP50Ms"].is_null());
+    assert!(r["daily"][0]["sourcesRejected"].is_null());
+    assert_eq!(r["daily"][2]["sourcesRejected"], 0);
     assert_eq!(r["daily"][0]["observed"], false);
     assert_eq!(r["daily"][1]["observed"], false);
     assert_eq!(r["daily"][2]["observed"], true);

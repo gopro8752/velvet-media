@@ -1,5 +1,8 @@
 package tv.velvet.data.streams
 
+import tv.velvet.core.VelvetCore
+import java.util.Locale
+
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -20,7 +23,6 @@ import tv.velvet.data.model.StreamSourceConfig
 import tv.velvet.data.net.await
 import tv.velvet.data.settings.SettingsRepository
 import java.io.InputStream
-import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 /**
@@ -40,7 +42,7 @@ class StreamRepositoryImpl(
     private val settings: SettingsRepository,
 ) : StreamRepository {
 
-    // Internal, not private: [streamComparator] is pure and unit-tested directly —
+    // Internal, not private: [ranked] is pure and unit-tested directly —
     // the tests must exercise the EXACT production ordering, not a re-implementation.
     internal companion object {
         const val SOURCE_TIMEOUT_MS = 12_000L
@@ -73,38 +75,19 @@ class StreamRepositoryImpl(
          */
         val SIZE_TEXT = Regex("(?i)(\\d+(?:[.,]\\d+)?)\\s*([TGMK]i?B)\\b")
 
-        /**
-         * THE stream ordering — best playable quality first, size demoted to tiebreaker.
-         *
-         * Sorting by size within a resolution picked the BIGGEST file, not the best: a
-         * bloated 90 GB HDR10 web encode outranked a 60 GB DoVi TrueHD remux. So after
-         * the resolution tiers, real quality signals decide — remux beats re-encode,
-         * then dynamic range (DoVi > HDR10+ > HDR10/HDR > none), then audio (TrueHD
-         * Atmos > DTS-X > … > DD), and only THEN does size break the remaining ties.
-         *
-         * 3D (side-by-side / over-under) sinks below every 2D release: it's almost never
-         * wanted on a normal screen, so autoPick, the picker order, and probeStreams all
-         * prefer 2D. A 3D release only surfaces if nothing else exists.
-         *
-         * Semantic twin of velvet-backend's release::cmp_streams (ported from this app's
-         * StreamTags) — the backend pre-warms whatever this order puts first, so the two
-         * MUST keep agreeing or the pre-warm warms the wrong file.
-         */
-        fun streamComparator(preferredQuality: String): Comparator<StreamOption> =
-            compareBy<StreamOption> { StreamTags.is3D(it.title) }
-                .thenByDescending { it.quality?.equals(preferredQuality, ignoreCase = true) == true }
-                .thenByDescending { qualityRank(it.quality) }
-                .thenByDescending { StreamTags.isRemux(it.title) }
-                .thenByDescending { StreamTags.hdrRank(it.title) }
-                .thenByDescending { StreamTags.audioRank(it.title) }
-                .thenByDescending { it.sizeBytes ?: -1L }
-
-        private fun qualityRank(quality: String?): Int = when (quality?.lowercase(Locale.US)) {
-            "2160p" -> 4
-            "1080p" -> 3
-            "720p" -> 2
-            "480p" -> 1
-            else -> 0
+        /** Parse each release once, with the same Rust key as the warm engine. */
+        fun ranked(streams: List<StreamOption>, preferredQuality: String): List<StreamOption> {
+            val pref = preferredQuality.encodeToByteArray()
+            val keys = streams.map { stream ->
+                val readiness = when (stream.sourceReadiness?.status) {
+                    "ready" -> 0
+                    "unavailable" -> 2
+                    else -> 1
+                }
+                VelvetCore.rank(stream.title.encodeToByteArray(), stream.quality.orEmpty().encodeToByteArray(), pref, readiness)
+            }
+            return streams.indices.sortedWith(compareBy<Int> { keys[it] }
+                .thenByDescending { streams[it].sizeBytes ?: -1L }).map(streams::get)
         }
     }
 
@@ -161,7 +144,7 @@ class StreamRepositoryImpl(
     }
 
     override fun sortStreams(streams: List<StreamOption>, preferredQuality: String): List<StreamOption> =
-        streams.sortedWith(streamComparator(preferredQuality))
+        ranked(streams, preferredQuality)
 
     override fun autoPick(
         streams: List<StreamOption>,

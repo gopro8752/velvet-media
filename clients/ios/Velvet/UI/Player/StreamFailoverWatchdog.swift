@@ -1,13 +1,10 @@
+import VelvetCore
 import Foundation
 
 /// Bounds silent waits independently of VLC's HTTP retries. Sample with a
 /// monotonic clock on the player actor; reset on each source or explicit seek.
 /// The caller owns retry budgets, candidate selection and playback eligibility.
 struct StreamFailoverWatchdog {
-    static let startupNoProgressMs: Int64 = 6_000
-    static let startupMaxBufferingMs: Int64 = 12_000
-    static let rebufferNoProgressMs: Int64 = 15_000
-
     private var generation: UInt64?
     private var bufferingStartedAt: Int64?
     private var lastProgressAt: Int64 = 0
@@ -16,9 +13,11 @@ struct StreamFailoverWatchdog {
     private var hasDuration = false
     private var hasPlayed = false
     private var triggered = false
+    private(set) var fastStartup = false
 
     mutating func reset(nowMs: Int64, generation: UInt64, positionMs: Int64 = 0,
-                        bufferedPositionMs: Int64 = 0, durationMs: Int64 = 0, established: Bool = false) {
+                        bufferedPositionMs: Int64 = 0, durationMs: Int64 = 0, established: Bool = false,
+                        automaticWithFallback: Bool = false) {
         self.generation = generation
         bufferingStartedAt = nowMs
         lastProgressAt = nowMs
@@ -26,6 +25,8 @@ struct StreamFailoverWatchdog {
         lastBufferedPositionMs = max(bufferedPositionMs, 0)
         hasDuration = durationMs > 0
         hasPlayed = established
+        fastStartup = automaticWithFallback && !established && !hasDuration
+            && lastPositionMs == 0 && lastBufferedPositionMs == 0
         triggered = false
     }
 
@@ -48,6 +49,8 @@ struct StreamFailoverWatchdog {
         lastBufferedPositionMs = buffered
         hasDuration = hasDuration || durationMs > 0
 
+        // A real sign of life permanently restores the normal startup budget.
+        if progressed { fastStartup = false }
         guard eligible, playWhenReady, !suppressed, buffering || isPlaying else {
             bufferingStartedAt = nil
             lastProgressAt = nowMs
@@ -68,10 +71,7 @@ struct StreamFailoverWatchdog {
         }
         if progressed { lastProgressAt = nowMs }
         guard !triggered else { return false }
-        let noProgressLimit = hasPlayed ? Self.rebufferNoProgressMs : Self.startupNoProgressMs
-        let stalled = nowMs - lastProgressAt >= noProgressLimit
-        let startupExpired = !hasPlayed && nowMs - (bufferingStartedAt ?? nowMs) >= Self.startupMaxBufferingMs
-        if stalled || startupExpired { triggered = true }
+        triggered = velvet_failover(nowMs, bufferingStartedAt ?? nowMs, lastProgressAt, 0, hasPlayed, fastStartup)
         return triggered
     }
 }

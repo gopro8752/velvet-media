@@ -1,9 +1,10 @@
+import VelvetCore
 import Foundation
 import Combine
 import SwiftData
 import UIKit
 
-/// Watch-state sync client for the velvet-sync server (~/velvet-sync/server.py)
+/// Watch-state sync client for the Velvet backend
 /// — the same last-write-wins store the Shield talks to, so progress, watched
 /// history and My List stay identical across devices.
 ///
@@ -732,7 +733,7 @@ final class SyncEngine {
         // shows on the TV).
         for row in state.profiles {
             let local = localProfile(id: row.id)
-            if let local, ms(local.updatedAt) >= row.updatedAt { continue }
+            if let local, !velvet_accept_update(row.updatedAt, ms(local.updatedAt)) { continue }
             if row.deleted, row.id == settings.activeProfileId {
                 // Prefer the name the row carries; fall back to the local copy
                 // (a rename could have ridden along with the tombstone).
@@ -761,7 +762,7 @@ final class SyncEngine {
         // active profile, since every profile's rows arrive here.
         for row in state.progress {
             let local = localProgress(profileId: row.profileId, mediaId: row.mediaId, typeKey: row.type)
-            if let local, ms(local.updatedAt) >= row.updatedAt { continue }
+            if let local, !velvet_accept_update(row.updatedAt, ms(local.updatedAt)) { continue }
             if row.deleted {
                 if let local { context.delete(local); applied += 1 }
             } else if let local {
@@ -794,7 +795,7 @@ final class SyncEngine {
         for row in state.watched {
             let local = localWatched(profileId: row.profileId, mediaId: row.mediaId,
                                      season: row.season, episode: row.episode)
-            if let local, ms(local.watchedAt) >= row.updatedAt { continue }
+            if let local, !velvet_accept_update(row.updatedAt, ms(local.watchedAt)) { continue }
             if row.deleted {
                 if let local { context.delete(local); applied += 1 }
             } else if let local {
@@ -811,7 +812,7 @@ final class SyncEngine {
 
         for row in state.mylist {
             let local = localMyList(profileId: row.profileId, mediaId: row.mediaId, typeKey: row.type)
-            if let local, ms(local.addedAt) >= row.updatedAt { continue }
+            if let local, !velvet_accept_update(row.updatedAt, ms(local.addedAt)) { continue }
             if row.deleted {
                 if let local { context.delete(local); applied += 1 }
             } else if let local {

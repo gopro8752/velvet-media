@@ -1,5 +1,7 @@
 package tv.velvet.data.companion
 
+import tv.velvet.core.VelvetCore
+
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
@@ -111,10 +113,9 @@ class TvHandoffSession {
 
 /** A transfer is allowed even in the first 30 seconds or the last 5% of a title. */
 internal fun handoffPlaybackReached(positionMs: Long, targetMs: Long, playing: Boolean, seekPending: Boolean): Boolean =
-    playing && !seekPending && positionMs >= (targetMs - 2_000).coerceAtLeast(0) && positionMs <= targetMs + 15_000
+    VelvetCore.handoffPosition(positionMs, targetMs, playing, seekPending)
 
 internal fun exactHandoffPath(handoff: TvHandoff): String? {
     val id = handoff.sourceHint?.streamId ?: return null
-    if (!id.matches(Regex("[0-9a-f]{16}"))) return null
-    return handoff.playbackPath?.takeIf { it == "/stream/$id" }
+    return handoff.playbackPath?.takeIf { it == "/stream/$id" && VelvetCore.validPath(it.encodeToByteArray()) }
 }

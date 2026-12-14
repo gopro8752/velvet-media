@@ -6,16 +6,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import tv.velvet.data.model.StreamOption
 
-/**
- * Regression tests for the real-quality stream ordering, mirroring velvet-backend's
- * release.rs `best_quality_wins_the_sort` test — the backend's cmp_streams was ported
- * FROM this app and now pre-warms whatever this order puts first, so the two sides
- * must keep agreeing on "best" or the pre-warm warms the wrong file.
- *
- * Exercises [StreamRepositoryImpl.streamComparator] directly: it is the exact
- * production comparator (sortStreams delegates to it), pure, and free of Android
- * plumbing — no Context/DataStore needed to pin the ordering down.
- */
+/** Exercise the native ranking key and stable Kotlin size tie-breaker. */
 class StreamSortTest {
 
     /** Minimal StreamOption: quality is what parseQuality would read off the title. */
@@ -42,7 +33,7 @@ class StreamSortTest {
         stream("Movie.2026.2160p.3D.SBS.BluRay.TrueHD-X", "2160p", 80)
 
     private fun sort(vararg streams: StreamOption): List<StreamOption> =
-        streams.toList().sortedWith(StreamRepositoryImpl.streamComparator("2160p"))
+        StreamRepositoryImpl.ranked(streams.toList(), "2160p")
 
     @Test
     fun bestQualityWinsTheSort() {

@@ -176,6 +176,7 @@ pub fn migrate(conn: &Connection) -> anyhow::Result<()> {
           sid TEXT PRIMARY KEY, nzb_url TEXT NOT NULL,
           reason TEXT NOT NULL, found_at INTEGER NOT NULL
         );
+        CREATE INDEX IF NOT EXISTS bad_releases_age ON bad_releases(found_at DESC, sid);
         CREATE TABLE IF NOT EXISTS blocked_releases (
           sid TEXT PRIMARY KEY, reason TEXT NOT NULL, blocked_at INTEGER NOT NULL
         );
@@ -403,7 +404,7 @@ fn apply_row(conn: &Connection, spec: &TableSpec, item: &Map<String, Value>) -> 
         .optional()
         .unwrap_or(None);
     if let Some(e) = existing {
-        if e >= updated_at {
+        if !velvet_core::playback::accept_update(updated_at, e) {
             return false; // stored row is newer or same — LWW keeps it
         }
     }

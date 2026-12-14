@@ -6,7 +6,7 @@ The dependency sources and their license/notice files are available from each li
 
 ## Container runtime
 
-The Dockerfile separately installs Debian packages including FFmpeg, Chromaprint, PAR2, certificate bundles, and their dependencies. Their copyright and license files remain under `/usr/share/doc` in the image. FFmpeg and some libraries have GPL/LGPL obligations; anyone distributing a complete container must provide the corresponding source and other materials required by those components' applicable licenses. The source-available Velvet license does not cover or restrict those components. Debian source package versions should match the actual built image; base image tags and package repositories can change between builds.
+The Dockerfile separately installs Debian packages including FFmpeg, Chromaprint, certificate bundles, and their dependencies. Their copyright and license files remain under `/usr/share/doc` in the image. FFmpeg and some libraries have GPL/LGPL obligations; anyone distributing a complete container must provide the corresponding source and other materials required by those components' applicable licenses. The source-available Velvet license does not cover or restrict those components. Debian source package versions should match the actual built image; base image tags and package repositories can change between builds.
 
 The optional `with-codex` target includes Node.js (MIT with third-party notices) and the official Codex CLI package (Apache-2.0 with third-party components). Their own package notices and upstream licenses apply. Authentication is created at runtime and is not a distributed component.
 
