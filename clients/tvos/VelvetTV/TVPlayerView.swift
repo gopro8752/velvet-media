@@ -52,6 +52,27 @@ struct TVPlayerView: View {
     }
 }
 
+/// Only receive remote events when the transport is hidden. A tvOS plain
+/// button still draws a rounded focus highlight over its entire label.
+struct TVPlaybackWakeButton: View {
+    let label: String
+    let wake: () -> Void
+
+    var body: some View {
+        Button(action: wake) { Color.clear.contentShape(Rectangle()) }
+            .buttonStyle(WakeStyle())
+            .focusEffectDisabled()
+            .accessibilityLabel(label)
+            .onMoveCommand { _ in wake() }
+    }
+
+    private struct WakeStyle: ButtonStyle {
+        func makeBody(configuration: Configuration) -> some View {
+            configuration.label
+        }
+    }
+}
+
 private struct TVPlayerScreen: View {
     @ObservedObject var vm: PlayerViewModel
     let onAdvanceQueue: ((CategoryQueueAdvance) -> Void)?
@@ -82,10 +103,8 @@ private struct TVPlayerScreen: View {
             }
             if vm.phase == .playing {
                 if !controls && panel == nil {
-                    Button { showControls() } label: { Color.clear.contentShape(Rectangle()) }
-                        .buttonStyle(.plain).focused($focus, equals: "surface")
-                        .accessibilityLabel("Show playback controls")
-                        .onMoveCommand { _ in showControls() }
+                    TVPlaybackWakeButton(label: "Show playback controls", wake: showControls)
+                        .focused($focus, equals: "surface")
                 }
                 if controls && panel == nil { transport.transition(.opacity.combined(with: .move(edge: .bottom))) }
                 if vm.isBuffering { ProgressView().tint(.white).scaleEffect(1.4).allowsHitTesting(false) }

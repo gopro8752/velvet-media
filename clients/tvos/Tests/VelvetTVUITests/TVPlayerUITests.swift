@@ -1,4 +1,38 @@
 import XCTest
+import UIKit
+
+extension XCTestCase {
+    /// The VOD fixture and the HLS derived from it are both solid blue.
+    /// Inspect the composited picture after the invisible wake target has
+    /// focus. Checking that playback advances alone misses a full-screen tint.
+    @MainActor
+    func checkIdleVideo(_ app: XCUIApplication, wake: String, play: String,
+                        command: XCUIRemote.Button) throws {
+        let surface = app.buttons[wake]
+        XCTAssertTrue(surface.waitForExistence(timeout: 14))
+        let focused = XCTNSPredicateExpectation(predicate: NSPredicate(format: "hasFocus == true"), object: surface)
+        XCTAssertEqual(XCTWaiter.wait(for: [focused], timeout: 4), .completed)
+        // Allow both the transport transition and tvOS focus animation to finish.
+        Thread.sleep(forTimeInterval: 0.6)
+        let shot = app.screenshot()
+        let capture = XCTAttachment(screenshot: shot)
+        capture.name = "Idle video • " + wake
+        capture.lifetime = .keepAlways
+        add(capture)
+        let frame = try XCTUnwrap(shot.image.cgImage)
+        let patch = try XCTUnwrap(frame.cropping(to: CGRect(x: frame.width / 2 - 16,
+            y: frame.height / 2 - 16, width: 32, height: 32)))
+        let pixel = try XCTUnwrap(CGContext(data: nil, width: 1, height: 1,
+            bitsPerComponent: 8, bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue))
+        pixel.draw(patch, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        let rgb = try XCTUnwrap(pixel.data).assumingMemoryBound(to: UInt8.self)
+        XCTAssertTrue(rgb[0] < 75 && rgb[1] < 75 && rgb[2] > 180,
+                      "Expected unobscured blue, got RGB \(rgb[0]), \(rgb[1]), \(rgb[2])")
+        XCUIRemote.shared.press(command)
+        XCTAssertTrue(app.buttons[play].waitForExistence(timeout: 5))
+    }
+}
 
 @MainActor
 final class TVPlayerUITests: XCTestCase {
@@ -52,6 +86,16 @@ final class TVPlayerUITests: XCTestCase {
             try await Task.sleep(for: .milliseconds(250))
         }
         XCTFail("Apple TV never acknowledged the exact-stream handoff.")
+    }
+
+    func testIdleMovieStaysVisibleWhenControlsHideAndReopen() throws {
+        app.launchArguments = ["-VelvetDeepLink", "velvet://play/movie/999001"]
+        app.launch()
+        XCTAssertTrue(app.buttons["player.play"].waitForExistence(timeout: 20))
+        for command in [XCUIRemote.Button.select, .up] {
+            try checkIdleVideo(app, wake: "Show playback controls", play: "player.play", command: command)
+        }
+        remote.press(.menu)
     }
 
     func testRemotePlaybackControlsSourcesAndTracksThenReturnToBrowsing() throws {

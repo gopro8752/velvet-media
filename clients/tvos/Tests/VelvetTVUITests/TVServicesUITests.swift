@@ -33,6 +33,7 @@ final class TVServicesUITests: XCTestCase {
         capture("Live TV guide with remote focus")
         try select(channel)
         XCTAssertTrue(app.buttons["live.play"].waitForExistence(timeout: 20), "The generated HLS fixture should play natively.")
+        try checkIdleVideo(app, wake: "Show live controls", play: "live.play", command: .select)
         remote.press(.menu)
         XCTAssertTrue(channel.waitForExistence(timeout: 10))
     }
@@ -64,6 +65,7 @@ final class TVServicesUITests: XCTestCase {
         XCTAssertTrue(app.buttons["live.play"].waitForExistence(timeout: 20), "Sports should use the server's native HLS lease.")
         XCTAssertTrue(app.staticTexts["Comets at Meteors"].exists)
         capture("Native sports playback")
+        try checkIdleVideo(app, wake: "Show live controls", play: "live.play", command: .right)
         remote.press(.menu)
         XCTAssertTrue(app.buttons["sports.event.fixture-game"].waitForExistence(timeout: 10))
     }

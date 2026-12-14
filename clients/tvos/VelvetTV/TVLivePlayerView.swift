@@ -50,9 +50,8 @@ private struct TVLivePlayerScreen: View {
                 PlayerVideoSurface(engine: engine).id(ObjectIdentifier(engine)).ignoresSafeArea()
             }
             if !controls && picker == nil && vm.phase == .playing {
-                Button { showControls() } label: { Color.clear.contentShape(Rectangle()) }
-                    .buttonStyle(.plain).focused($focus, equals: "surface")
-                    .accessibilityLabel("Show live controls").onMoveCommand { _ in showControls() }
+                TVPlaybackWakeButton(label: "Show live controls", wake: showControls)
+                    .focused($focus, equals: "surface")
             }
             if picker == nil {
                 if controls || vm.phase != .playing { transport }
