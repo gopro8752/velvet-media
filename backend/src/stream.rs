@@ -962,34 +962,60 @@ impl StreamState {
     /// Register the exact source privately so its public id survives a restart.
     /// Registrations never warm, resolve, or probe alternate releases.
     pub async fn register(&self, nzb_url: &str) -> String {
-        let id = fnv_hex(nzb_url.as_bytes());
-        {
-            let conn = self.db.lock().unwrap();
-            let result = conn.execute(
-                "INSERT INTO stream_registrations (sid, nzb_url, touched_at) \
-                 VALUES (?1, ?2, strftime('%s','now')*1000) \
-                 ON CONFLICT(sid) DO UPDATE SET touched_at=excluded.touched_at \
-                 WHERE stream_registrations.nzb_url=excluded.nzb_url",
-                rusqlite::params![id, nzb_url],
-            );
-            if result.is_err() {
-                // Never include a source URL or database bind values in logs.
-                tracing::warn!("could not persist a stream registration");
-            }
-            // Keep private source credentials bounded on disk. Active in-memory
-            // registrations still work; a later resolve refreshes their age.
-            let _ = conn.execute(
-                "DELETE FROM stream_registrations WHERE sid IN \
-                 (SELECT sid FROM stream_registrations ORDER BY touched_at DESC, sid LIMIT -1 OFFSET 50000)",
-                [],
-            );
+        self.register_many(&[nzb_url]).pop().expect("one stream ID per URL")
+    }
+
+    /// Return one ID per input, in order, including repeats. A whole resolver
+    /// response incurs one SQLite commit and one retention pass.
+    pub fn register_many(&self, urls: &[&str]) -> Vec<String> {
+        if urls.is_empty() {
+            return Vec::new();
         }
-        self.streams
-            .lock()
-            .unwrap()
-            .entry(id.clone())
-            .or_insert_with(|| Self::entry(nzb_url.to_owned()));
-        id
+        let ids: Vec<_> = urls.iter().map(|url| fnv_hex(url.as_bytes())).collect();
+        let mut seen = std::collections::HashSet::with_capacity(ids.len());
+        let mut distinct = Vec::with_capacity(ids.len());
+        for (id, &url) in ids.iter().zip(urls) {
+            if seen.insert(id) {
+                distinct.push((id, url));
+            }
+        }
+
+        let persist = || -> rusqlite::Result<()> {
+            let mut conn = self.db.lock().unwrap();
+            let tx = conn.transaction()?;
+            {
+                let mut upsert = tx.prepare(
+                    "INSERT INTO stream_registrations (sid, nzb_url, touched_at) \
+                     VALUES (?1, ?2, strftime('%s','now')*1000) \
+                     ON CONFLICT(sid) DO UPDATE SET touched_at=excluded.touched_at \
+                     WHERE stream_registrations.nzb_url=excluded.nzb_url",
+                )?;
+                for &(id, url) in &distinct {
+                    upsert.execute([id.as_str(), url])?;
+                }
+            }
+            // Retain the same newest 50,000 IDs (sid ascending breaks ties).
+            // Walk the age index from its oldest end only for excess rows.
+            tx.execute(
+                "DELETE FROM stream_registrations WHERE sid IN \
+                 (SELECT sid FROM stream_registrations ORDER BY touched_at ASC, sid DESC \
+                  LIMIT max(0, (SELECT count(*) FROM stream_registrations) - 50000))",
+                [],
+            )?;
+            tx.commit()
+        };
+        if persist().is_err() {
+            // Never include a source URL or database bind values in logs.
+            tracing::warn!(count = distinct.len(), "could not persist stream registrations");
+        }
+
+        // Keep active entries and their warmed data even if persistence failed.
+        // Never lock the registry while holding the database lock.
+        let mut streams = self.streams.lock().unwrap();
+        for (id, url) in distinct {
+            streams.entry(id.clone()).or_insert_with(|| Self::entry(url.to_owned()));
+        }
+        ids
     }
 
     fn entry(nzb_url: String) -> Arc<StreamEntry> {
@@ -2709,6 +2735,72 @@ mod tests {
         assert_ne!(sid, other);
         assert_eq!(restored.lookup(&sid).unwrap().nzb_url, source);
         assert!(!restored.is_registered("0000000000000000"));
+    }
+
+    #[tokio::test]
+    async fn batch_registration_preserves_order_existing_entries_and_restart_identity() {
+        let st = test_state();
+        let a = "https://fixture.invalid/a.nzb";
+        let b = "https://fixture.invalid/b.nzb";
+        let c = "https://fixture.invalid/c.nzb";
+        let previous = st.register(b).await;
+        let active = st.lookup(&previous).unwrap();
+        let before = {
+            let db = st.db.lock().unwrap();
+            db.execute("UPDATE stream_registrations SET touched_at=1", []).unwrap();
+            db.total_changes()
+        };
+        assert!(st.register_many(&[]).is_empty());
+        let urls = [c, b, c, a, b];
+        let ids = st.register_many(&urls);
+        assert_eq!(ids, urls.map(|url| fnv_hex(url.as_bytes())));
+        assert_eq!(ids[1], previous);
+        assert!(Arc::ptr_eq(&active, &st.lookup(&previous).unwrap()));
+        {
+            let db = st.db.lock().unwrap();
+            assert_eq!(db.total_changes() - before, 3, "one write per unique ID");
+            let refreshed: i64 = db.query_row(
+                "SELECT count(*) FROM stream_registrations WHERE touched_at>1", [], |r| r.get(0),
+            ).unwrap();
+            assert_eq!(refreshed, 3);
+        }
+        let restored = StreamState::new(Pool::new(&[]), reqwest::Client::new(), st.db.clone());
+        for (sid, url) in ids.iter().zip(urls) {
+            assert_eq!(restored.lookup(sid).unwrap().nzb_url, url);
+        }
+    }
+
+    #[test]
+    fn batch_registration_trims_only_oldest_excess_rows_with_stable_ties() {
+        let st = test_state();
+        st.db.lock().unwrap().execute_batch(
+            "WITH RECURSIVE sequence(n) AS (
+                SELECT 1 UNION ALL SELECT n+1 FROM sequence WHERE n<50000
+             )
+             INSERT INTO stream_registrations
+             SELECT printf('%016x', n), 'fixture', CASE WHEN n<=3 THEN 1 ELSE 2 END FROM sequence;",
+        ).unwrap();
+        let ids = st.register_many(&["a", "b", "a"]);
+        let db = st.db.lock().unwrap();
+        let count: i64 = db.query_row("SELECT count(*) FROM stream_registrations", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 50_000);
+        let contains = |id: &str| db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM stream_registrations WHERE sid=?1)", [id], |r| r.get::<_, bool>(0),
+        ).unwrap();
+        assert!(ids.iter().all(|id| contains(id)));
+        assert!(contains("0000000000000001"));
+        assert!(!contains("0000000000000002"));
+        assert!(!contains("0000000000000003"));
+    }
+
+    #[test]
+    fn batch_registration_keeps_in_memory_playback_if_persistence_fails() {
+        let st = test_state();
+        st.db.lock().unwrap().execute("DROP TABLE stream_registrations", []).unwrap();
+        let urls = ["https://fixture.invalid/a.nzb", "https://fixture.invalid/b.nzb"];
+        for (sid, url) in st.register_many(&urls).iter().zip(urls) {
+            assert_eq!(st.lookup(sid).unwrap().nzb_url, url);
+        }
     }
 
     #[test]

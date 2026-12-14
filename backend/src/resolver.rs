@@ -452,6 +452,47 @@ async fn manifest() -> impl IntoResponse {
     }))
 }
 
+/// The apps give discovery 12 seconds including network transit. Query the
+/// indexers together, then leave time for registration and response delivery.
+/// Restore configured order before ranking so ties don't depend on latency.
+async fn query_indexers(
+    http: &reqwest::Client,
+    indexers: &[Indexer],
+    is_tmdb: bool,
+    key: &str,
+    se: Option<(u32, u32)>,
+    budget: std::time::Duration,
+) -> Vec<NzbResult> {
+    use futures::{stream, StreamExt};
+    use tokio::time::{timeout_at, Instant};
+    let deadline = Instant::now() + budget;
+    let mut queries = stream::iter(0..indexers.len())
+        .map(|i| async move {
+            let ix = &indexers[i];
+            let result = match (is_tmdb, se) {
+                (false, Some((s, e))) => search_series(http, ix, key, s, e).await,
+                (false, None) => search_movie(http, ix, key).await,
+                (true, Some((s, e))) => search_series_tmdb(http, ix, key, s, e).await,
+                (true, None) => search_movie_tmdb(http, ix, key).await,
+            };
+            (i, result)
+        })
+        .buffer_unordered(8);
+    let mut batches = vec![Vec::new(); indexers.len()];
+    let mut received = 0;
+    while let Ok(Some((i, result))) = timeout_at(deadline, queries.next()).await {
+        received += 1;
+        // reqwest errors may include the indexer's private API key.
+        if let Ok(items) = result {
+            batches[i] = items;
+        }
+    }
+    if received < indexers.len() {
+        tracing::warn!(received, total = indexers.len(), "indexer deadline reached");
+    }
+    batches.into_iter().flatten().collect()
+}
+
 /// GET /stream/{movie|series}/{id}.json — the app-compatible stream list. `id`
 /// is `tt123` for movies or `tt123:season:episode` for series (with `.json`).
 async fn streams(
@@ -474,19 +515,16 @@ async fn streams(
         None
     };
 
-    // Query every indexer, merge results.
-    let mut results: Vec<NzbResult> = Vec::new();
-    for ix in st.indexers.iter() {
-        let r = match (is_tmdb, se) {
-            (false, Some((s, e))) => search_series(&st.stream.http, ix, key, s, e).await,
-            (false, None) => search_movie(&st.stream.http, ix, key).await,
-            (true, Some((s, e))) => search_series_tmdb(&st.stream.http, ix, key, s, e).await,
-            (true, None) => search_movie_tmdb(&st.stream.http, ix, key).await,
-        };
-        if let Ok(mut list) = r {
-            results.append(&mut list);
-        }
-    }
+    let start = std::time::Instant::now();
+    let mut results = query_indexers(
+        &st.stream.http,
+        &st.indexers,
+        is_tmdb,
+        key,
+        se,
+        std::time::Duration::from_secs(8),
+    ).await;
+    let search_ms = start.elapsed().as_millis() as u64;
 
     // Server-side ordering (benefits every Stremio client, not just Velvet).
     // Full quality hierarchy — "the actual best quality possible" first:
@@ -501,26 +539,17 @@ async fn streams(
     // De-dupe by title, register each NZB, and shape as Stremio streams. The raw
     // release title still rides through so the app's own tag parse + 3D badge apply.
     let mut seen = std::collections::HashSet::new();
-    let mut out = Vec::new();
-    let mut warm_candidates = Vec::new();
-    let mut all_sids: Vec<String> = Vec::new();
-    for r in results {
-        if !seen.insert(r.title.clone()) {
-            continue;
-        }
-        // Never offer a release the verifier has condemned (missing articles) —
-        // this is what makes each mid-play failure a one-time event instead of
-        // a nightly ritual.
-        if st.stream.is_condemned(&r.nzb_url) {
-            continue;
-        }
-        let stream_id = st.stream.register(&r.nzb_url).await;
-        all_sids.push(stream_id.clone());
+    results.retain(|r| !st.stream.is_condemned(&r.nzb_url) && seen.insert(r.title.clone()));
+    let urls: Vec<_> = results.iter().map(|r| r.nzb_url.as_str()).collect();
+    let ids = st.stream.register_many(&urls);
+    let mut ranked = Vec::with_capacity(ids.len());
+    let mut warm_candidates = Vec::with_capacity(ids.len());
+    for (r, stream_id) in results.into_iter().zip(ids) {
         warm_candidates.push(crate::warm::WarmCandidate { sid: stream_id.clone(), title: r.title.clone(), size: r.size });
         let readiness = st.stream.source_readiness(&stream_id);
         let url = format!("{}/stream/{}", st.public_base.trim_end_matches('/'), stream_id);
         let quality = crate::release::quality(&r.title).unwrap_or("");
-        out.push(json!({
+        let item = json!({
             "name": format!("Velvet{}", if quality.is_empty() { String::new() } else { format!(" {quality}") }),
             "title": r.title,
             "url": url,
@@ -530,16 +559,24 @@ async fn streams(
                 "bingeGroup": format!("velvet-{}", release_group(&r.title)),
                 "velvetSourceReadiness": readiness,
             },
-        }));
+        });
+        ranked.push((readiness_rank(readiness.status), stream_id, item));
     }
 
-    // Keep quality order within each readiness tier. Cached failures remain
-    // available for an explicit retry, but never outrank a validated startup.
-    out.sort_by_key(|value| readiness_rank(value["behaviorHints"]["velvetSourceReadiness"]["status"].as_str().unwrap_or("unverified")));
-    all_sids.sort_by_key(|sid| readiness_rank(st.stream.source_readiness(sid).status));
+    // One readiness snapshot per ID keeps the recovery order and displayed
+    // list consistent even if a background probe finishes while sorting.
+    ranked.sort_by_key(|entry| entry.0);
+    let (all_sids, out): (Vec<_>, Vec<_>) = ranked.into_iter()
+        .map(|(_, sid, item)| (sid, item)).unzip();
     st.stream.set_recovery_candidates(&all_sids);
     crate::warm::spawn_warm_streams(st.stream.clone(), warm_candidates);
 
+    tracing::info!(
+        search_ms,
+        total_ms = start.elapsed().as_millis() as u64,
+        sources = out.len(),
+        "stream discovery complete"
+    );
     Json(json!({ "streams": out }))
 }
 
@@ -803,6 +840,37 @@ mod fallback_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn slow_indexer_does_not_hide_matches_or_change_priority() {
+        use axum::{routing::get, Router};
+        use std::time::Duration;
+        let response = r#"<rss><channel><item><title>Movie.2160p</title><enclosure url="https://example.invalid/a.nzb"/></item></channel></rss>"#;
+        let app = Router::new()
+            .route("/stuck/api", get(|| async { std::future::pending::<String>().await }))
+            .route("/first/api", get(move || async move {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                response
+            }))
+            .route("/second/api", get(move || async move { response }))
+            .route("/error/api", get(|| async { axum::http::StatusCode::BAD_GATEWAY }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let indexers = ["stuck", "first", "second", "error"].map(|name| Indexer {
+            name: name.into(),
+            url: format!("http://{addr}/{name}"),
+            api_key: "test-only".into(),
+        });
+        let results = tokio::time::timeout(Duration::from_secs(2), query_indexers(
+            &reqwest::Client::new(), &indexers, false, "123", None, Duration::from_millis(500),
+        )).await.expect("slow indexer prevented discovery");
+        server.abort();
+        assert_eq!(
+            results.iter().map(|r| r.indexer.as_str()).collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+    }
 
     #[test]
     fn parses_newznab_items() {
