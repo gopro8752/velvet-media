@@ -33,7 +33,7 @@ private final class TVGuideModel: ObservableObject {
     @Published var message: String?
     @Published var guideUnavailable = false
     @Published var lastProgramEnd: Date?
-    private let client: LiveTVServing
+    let client: LiveTVServing
     private var generation = UUID()
 
     init(client: LiveTVServing) { self.client = client }
@@ -82,6 +82,74 @@ private struct TVGuideSelection: Identifiable {
     let program: LiveProgram?
 }
 
+#if targetEnvironment(simulator)
+/// The same guide can list clear and protected channels. Let the server
+/// negotiate each tune instead of inferring DRM from names or channel IDs.
+@MainActor
+final class TVSimulatorLiveClient: ObservableObject, LiveTVServing {
+    @Published private(set) var protectedID: String?
+    private let client: LiveTVServing
+    private var latestTune = UUID()
+
+    init(_ client: LiveTVServing) { self.client = client }
+    func channels() async throws -> LiveChannelCatalog { try await client.channels() }
+    func guide() async throws -> LiveGuide { try await client.guide() }
+    func release(_ session: LiveSession) async { await client.release(session) }
+
+    func tune(channelID: String) async throws -> LiveSession {
+        let tune = UUID()
+        latestTune = tune
+        protectedID = nil
+        do {
+            let session = try await client.tune(channelID: channelID)
+            guard session.fairPlay != nil else { return session }
+            // An older bridge might allocate a protected session despite
+            // the simulator advertising only clear HLS. Return that lease.
+            await client.release(session)
+        } catch LiveTVError.server(_, 426) {
+            // The native Spectrum bridge needs FairPlay on Apple devices.
+        }
+        guard tune == latestTune else { throw CancellationError() }
+        protectedID = channelID
+        throw LiveTVError.server("Watch this protected channel on a physical Apple TV.", 426)
+    }
+}
+
+private struct TVSimulatorLivePlayer: View {
+    @StateObject var client: TVSimulatorLiveClient
+    let channel: LiveChannel
+    let channels: [LiveChannel]
+    @Binding var previewOnlyIDs: Set<String>
+    let details: (LiveChannel) -> TVGuideProgramSheet
+
+    var body: some View {
+        if let id = client.protectedID {
+            details(channels.first(where: { $0.id == id }) ?? channel)
+                .onAppear { previewOnlyIDs.insert(id) }
+        } else {
+            TVLivePlayerView(channel: channel, channels: channels, client: client)
+        }
+    }
+}
+#endif
+
+/// Provider logos include both black and white transparent marks. Give
+/// them a neutral tile with enough contrast against the dark guide.
+private struct TVStationLogo: View {
+    let url: URL
+    let size: CGFloat
+
+    var body: some View {
+        AsyncImage(url: url) { image in
+            image.resizable().scaledToFit().padding(size * 0.08)
+                .background(.white.opacity(0.46), in: RoundedRectangle(cornerRadius: size * 0.22))
+        } placeholder: {
+            Image(systemName: "tv").font(.system(size: size * 0.46))
+        }
+        .frame(width: size, height: size)
+    }
+}
+
 private struct TVGuideContent: View {
     @StateObject private var vm: TVGuideModel
     @State private var search = ""
@@ -92,6 +160,7 @@ private struct TVGuideContent: View {
     @State private var detail: TVGuideSelection?
     @State private var pendingPlayback: LiveChannel?
     @State private var playTarget: LivePlayTarget?
+    @State private var previewOnlyIDs = Set<String>()
     let configuration: TVServiceConfiguration
 
     init(client: LiveTVServing, configuration: TVServiceConfiguration) {
@@ -133,6 +202,7 @@ private struct TVGuideContent: View {
             favorites = Set(UserDefaults.standard.stringArray(forKey: configuration.favoriteKey) ?? [])
             browsingStart = nil
             highlighted = nil
+            previewOnlyIDs = []
             await vm.reload(reset: true)
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 300_000_000_000)
@@ -148,10 +218,21 @@ private struct TVGuideContent: View {
         }) { selected in
             TVGuideProgramSheet(selection: selected, favorite: favorites.contains(selected.channel.id),
                                 toggleFavorite: { toggleFavorite(selected.channel) },
-                                watch: { pendingPlayback = selected.channel; detail = nil })
+                                watch: previewOnlyIDs.contains(selected.channel.id) ? nil : {
+                                    pendingPlayback = selected.channel
+                                    detail = nil
+                                })
         }
         .fullScreenCover(item: $playTarget) { target in
+            #if targetEnvironment(simulator)
+            TVSimulatorLivePlayer(client: TVSimulatorLiveClient(vm.client), channel: target.channel,
+                                  channels: vm.channels, previewOnlyIDs: $previewOnlyIDs) { channel in
+                TVGuideProgramSheet(selection: TVGuideSelection(channel: channel, program: vm.schedules[channel.id]?.now(at: .now)),
+                                    favorite: favorites.contains(channel.id), toggleFavorite: { toggleFavorite(channel) }, watch: nil)
+            }
+            #else
             TVLivePlayerView(channel: target.channel, channels: vm.channels)
+            #endif
         }
     }
 
@@ -182,9 +263,11 @@ private struct TVGuideContent: View {
                 Text(program?.description ?? "Browse channels and upcoming programs. Select what's on now to watch; select a future program for details.")
                     .font(VelvetFont.body(21)).foregroundStyle(VelvetColors.textSecondary).lineLimit(2)
             }.frame(maxWidth: .infinity, alignment: .leading)
-            if let url = program?.imageUrl ?? channel?.logoUrl {
+            if let url = program?.imageUrl {
                 AsyncImage(url: url) { image in image.resizable().scaledToFit() } placeholder: { Color.clear }
                     .frame(width: 230, height: 120).clipShape(RoundedRectangle(cornerRadius: 18))
+            } else if let logo = channel?.logoUrl {
+                TVStationLogo(url: logo, size: 120)
             }
         }.frame(height: 155, alignment: .topLeading)
     }
@@ -230,14 +313,13 @@ private struct TVGuideContent: View {
                         ForEach(channels) { channel in
                             HStack(spacing: 0) {
                                 TVGuideCell {
-                                    playTarget = LivePlayTarget(channel: channel)
+                                    select(channel: channel, program: vm.schedules[channel.id]?.now(at: now), now: now)
                                 } focused: {
                                     highlighted = TVGuideSelection(channel: channel, program: vm.schedules[channel.id]?.now(at: now))
                                 } label: {
                                     HStack(spacing: 14) {
                                         if let url = channel.logoUrl {
-                                            AsyncImage(url: url) { image in image.resizable().scaledToFit() } placeholder: { Image(systemName: "tv") }
-                                                .frame(width: 45, height: 45)
+                                            TVStationLogo(url: url, size: 45)
                                         }
                                         VStack(alignment: .leading, spacing: 5) {
                                             if let number = channel.number { Text(number).font(VelvetFont.body(17)).foregroundStyle(VelvetColors.textSecondary) }
@@ -308,8 +390,11 @@ private struct TVGuideContent: View {
     }
 
     private func select(channel: LiveChannel, program: LiveProgram?, now: Date) {
-        if let program, !LiveGuidePolicy.isLive(program, at: now) { detail = TVGuideSelection(channel: channel, program: program) }
-        else { playTarget = LivePlayTarget(channel: channel) }
+        if previewOnlyIDs.contains(channel.id) || program.map({ !LiveGuidePolicy.isLive($0, at: now) }) == true {
+            detail = TVGuideSelection(channel: channel, program: program ?? vm.schedules[channel.id]?.now(at: now))
+        } else {
+            playTarget = LivePlayTarget(channel: channel)
+        }
     }
 
     private func lastWindow(now: Date) -> Date {
@@ -352,7 +437,7 @@ private struct TVGuideProgramSheet: View {
     let selection: TVGuideSelection
     @State var favorite: Bool
     let toggleFavorite: () -> Void
-    let watch: () -> Void
+    let watch: (() -> Void)?
     @Environment(\.dismiss) private var dismiss
     var body: some View {
         ZStack {
@@ -365,11 +450,17 @@ private struct TVGuideProgramSheet: View {
                         .font(VelvetFont.body(22)).foregroundStyle(VelvetColors.textSecondary)
                     Text(program.description ?? program.episodeTitle ?? "No description available.")
                         .font(VelvetFont.body(25)).fixedSize(horizontal: false, vertical: true)
+                }
+                if watch == nil {
+                    Label("You can browse the guide in Simulator. Watch this protected channel on a physical Apple TV.", systemImage: "appletv")
+                        .font(VelvetFont.body(21, .medium)).foregroundStyle(VelvetColors.textSecondary)
+                        .accessibilityIdentifier("live.protectedPreview")
+                } else {
                     Text("Upcoming programs are listings. Watch channel opens the live broadcast.")
                         .font(VelvetFont.body(19)).foregroundStyle(VelvetColors.textSecondary)
                 }
                 HStack(spacing: 24) {
-                    Button("Watch channel", action: watch).buttonStyle(TVGlassButtonStyle(prominent: true))
+                    if let watch { Button("Watch channel", action: watch).buttonStyle(TVGlassButtonStyle(prominent: true)) }
                     Button(favorite ? "Remove favorite" : "Favorite channel") { toggleFavorite(); favorite.toggle() }.buttonStyle(TVGlassButtonStyle())
                     Button("Close") { dismiss() }.buttonStyle(TVGlassButtonStyle())
                 }

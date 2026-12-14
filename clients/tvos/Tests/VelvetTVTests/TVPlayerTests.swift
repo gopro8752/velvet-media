@@ -41,7 +41,13 @@ final class TVPlayerTests: XCTestCase {
         XCTAssertFalse(String(describing: defaults.dictionaryRepresentation()).contains("secret"))
     }
 
-    func testTVVideoPolicyRejectsDolbyEvenOnHDRDisplayAndPreservesHDR10PlusFallback() {
+    func testTVVideoPolicyRoutesDolbyOnlyToCompatibleDisplaysAndContainers() {
+        let dv = TVVideoCompatibility(hdr10: true, hlg: true, dolbyVision: true)
+        XCTAssertTrue(dv.supports(title: "Movie.2160p.DV.HEVC.mp4"))
+        XCTAssertTrue(dv.supports(title: "Movie.2160p.DoVi.HDR10.WEB-DL"))
+        XCTAssertTrue(dv.supports(title: "Show.Dolby Vision.mkv"))
+        XCTAssertTrue(dv.supports(title: "Film.DV.Profile.7.REMUX"))
+        XCTAssertTrue(dv.supports(title: "Film.BluRay.DV.HEVC"))
         let hdr = TVVideoCompatibility(hdr10: true, hlg: false)
         XCTAssertFalse(hdr.supports(title: "Movie.2160p.DV.HEVC"))
         XCTAssertFalse(hdr.supports(title: "Movie.2160p.DV.HDR10.HEVC"), "A filename is not proof of a compatible base layer")
@@ -53,6 +59,26 @@ final class TVPlayerTests: XCTestCase {
         XCTAssertTrue(sdr.supports(title: "Movie.1080p.H264"))
         XCTAssertTrue(TVVideoCompatibility.isDolbyCodec("dvh1"))
         XCTAssertFalse(TVVideoCompatibility.isDolbyCodec("hevc"))
+    }
+
+    func testDirectRemuxRoutingIncludesTrueHDAndDiscDolbyVision() {
+        XCTAssertEqual(TVPlaybackRoute.select("Movie.UHD.BluRay.REMUX.DV.TrueHD.Atmos.mkv"), .direct)
+        XCTAssertEqual(TVPlaybackRoute.select("Movie.Dolby Vision.mp4"), .native)
+        XCTAssertEqual(TVPlaybackRoute.select("Movie.DV.5.1.WEB-DL"), .direct)
+        XCTAssertEqual(TVPlaybackRoute.select("Movie.True-HD.7.1.mp4"), .direct)
+        XCTAssertEqual(TVPlaybackRoute.select("Film.1080p.AAC"), .vlc)
+    }
+
+    func testTrueHDAlternatePrefersMainSurroundInTheSameLanguage() {
+        let tracks = [
+            PlayerTrack(id: 1, name: "Original", codec: "trhd", language: "eng", channelCount: 8),
+            PlayerTrack(id: 2, name: "Stereo", codec: "mp4a", language: "en", channelCount: 2),
+            PlayerTrack(id: 3, name: "Commentary", codec: "ac-3", language: "eng", channelCount: 8),
+            PlayerTrack(id: 4, name: "Surround", codec: "ac-3", language: "eng", channelCount: 6),
+            PlayerTrack(id: 5, name: "Dub", codec: "ec-3", language: "fra", channelCount: 8)
+        ]
+        XCTAssertEqual(MobileAudioSelection.preferred(in: tracks, currentId: 1, manualName: nil)?.id, 4)
+        XCTAssertEqual(MobileAudioSelection.preferred(in: tracks, currentId: 1, manualName: "Stereo")?.id, 2)
     }
 
     func testTimelineHandlesUnknownDurationAndOutOfRangeClock() {

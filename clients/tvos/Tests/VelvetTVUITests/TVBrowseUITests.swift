@@ -13,6 +13,30 @@ final class TVBrowseUITests: XCTestCase {
         app.launchEnvironment["VELVET_UI_FIXTURE"] = "http://127.0.0.1:18886"
     }
 
+    func testBackTogglesFloatingDockAndRestoresFocus() throws {
+        app.launch()
+        let details = app.buttons["home.heroDetails"]
+        XCTAssertTrue(details.waitForExistence(timeout: 20))
+        try focus(details)
+        let home = app.buttons["dock.home"]
+        XCTAssertFalse(home.exists)
+        remote.press(.menu)
+        XCTAssertTrue(waitUntil { home.hasFocus })
+        capture("Floating dock over Home")
+        remote.press(.menu)
+        XCTAssertTrue(waitUntil { !home.exists && details.hasFocus })
+        remote.press(.menu)
+        XCTAssertTrue(waitUntil { home.hasFocus })
+        remote.press(.right)
+        XCTAssertTrue(waitUntil { self.app.buttons["dock.search"].hasFocus })
+        remote.press(.select)
+        XCTAssertTrue(waitUntil { self.app.textFields["search.query"].exists && !home.exists })
+        remote.press(.menu)
+        XCTAssertTrue(waitUntil { self.app.buttons["dock.search"].hasFocus })
+        remote.press(.up)
+        XCTAssertTrue(waitUntil { !home.exists && self.app.textFields["search.query"].hasFocus })
+    }
+
     func testHomeDetailsAndRemoteBack() throws {
         app.launch()
         let heroDetails = app.buttons["home.heroDetails"]
@@ -24,6 +48,7 @@ final class TVBrowseUITests: XCTestCase {
         XCTAssertTrue(app.buttons["details.play"].exists)
         remote.press(.menu)
         XCTAssertTrue(heroDetails.waitForExistence(timeout: 10), "Back must return to browsing, not trap focus in navigation.")
+        XCTAssertFalse(app.buttons["dock.home"].exists)
         capture("Home after returning from details")
     }
 
@@ -93,8 +118,7 @@ final class TVBrowseUITests: XCTestCase {
         try openProfiles()
         let created = app.buttons["profiles.TV Test Viewer"]
         XCTAssertTrue(created.waitForExistence(timeout: 10))
-        try select(app.buttons["profiles.edit"])
-        try select(created)
+        try chooseProfileAction("Rename", on: created)
         XCTAssertTrue(name.waitForExistence(timeout: 10))
         try select(name)
         name.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 30) + "TV Renamed Viewer")
@@ -102,10 +126,17 @@ final class TVBrowseUITests: XCTestCase {
         try select(app.buttons["profiles.save"])
         let renamed = app.buttons["profiles.TV Renamed Viewer"]
         XCTAssertTrue(renamed.waitForExistence(timeout: 10))
-        try select(renamed)
-        try select(app.buttons["profiles.delete"])
+        try chooseProfileAction("Delete profile", on: renamed)
         try select(app.buttons["Delete"].firstMatch)
         XCTAssertTrue(waitUntil { !renamed.exists })
+    }
+
+    private func chooseProfileAction(_ title: String, on profile: XCUIElement) throws {
+        try focus(profile)
+        remote.press(.select, forDuration: 1.2)
+        let action = app.cells.containing(.other, identifier: title).firstMatch
+        XCTAssertTrue(action.waitForExistence(timeout: 5))
+        try select(action)
     }
 
     private func openProfiles() throws {
@@ -124,6 +155,7 @@ final class TVBrowseUITests: XCTestCase {
     /// Tests fail if an element is visually present but unreachable by remote.
     private func focus(_ element: XCUIElement, file: StaticString = #filePath, line: UInt = #line) throws {
         XCTAssertTrue(element.waitForExistence(timeout: 12), file: file, line: line)
+        var previousVerticalSource: CGRect?
         for _ in 0..<45 {
             if element.hasFocus { return }
             let focused = app.descendants(matching: .any).matching(NSPredicate(format: "hasFocus == true")).firstMatch
@@ -132,9 +164,17 @@ final class TVBrowseUITests: XCTestCase {
             let source = focused.frame
             let dy = target.midY - source.midY
             let dx = target.midX - source.midX
-            if abs(dy) > max(45, source.height * 0.7) {
+            // Settings panels have staggered rows. At the bottom of one
+            // column, a Down press can leave focus unchanged. Cross to the
+            // other column before continuing toward the requested button.
+            if previousVerticalSource == source, abs(dx) > 15 {
+                previousVerticalSource = nil
+                remote.press(dx > 0 ? .right : .left)
+            } else if abs(dy) > max(45, source.height * 0.7) {
+                previousVerticalSource = source
                 remote.press(dy > 0 ? .down : .up)
             } else if abs(dx) > 15 {
+                previousVerticalSource = nil
                 remote.press(dx > 0 ? .right : .left)
             } else {
                 remote.press(.down)

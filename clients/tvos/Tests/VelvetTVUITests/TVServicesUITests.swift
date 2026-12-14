@@ -37,6 +37,25 @@ final class TVServicesUITests: XCTestCase {
         XCTAssertTrue(channel.waitForExistence(timeout: 10))
     }
 
+    #if targetEnvironment(simulator)
+    func testProtectedGuideChannelExplainsHardwareRequirementAndReturnsToGuide() throws {
+        app.launchArguments = ["-VelvetDeepLink", "velvet://tab/live"]
+        app.launch()
+        let channel = app.buttons["live.channel.fixture-2"]
+        try select(channel)
+        let notice = app.descendants(matching: .any)["live.protectedPreview"].firstMatch
+        XCTAssertTrue(notice.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Now on Velvet 2"].exists)
+        XCTAssertFalse(app.buttons["Watch channel"].exists)
+        XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Update Velvet")).firstMatch.exists)
+        capture("Protected channel simulator preview")
+        remote.press(.menu)
+        XCTAssertTrue(channel.waitForExistence(timeout: 10))
+        try select(channel)
+        XCTAssertTrue(notice.waitForExistence(timeout: 5))
+    }
+    #endif
+
     func testSportsCatalogSourceSelectionAndNativePlayback() throws {
         app.launchArguments = ["-VelvetDeepLink", "velvet://tab/sports"]
         app.launch()

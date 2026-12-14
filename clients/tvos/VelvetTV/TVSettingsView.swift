@@ -4,10 +4,12 @@ struct TVSettingsView: View {
     @EnvironmentObject private var container: AppContainer
     @EnvironmentObject private var settings: SettingsStore
     @EnvironmentObject private var profiles: ProfileStore
+    @EnvironmentObject private var receiver: TVHandoffReceiverService
     @State private var backendDraft = ""
     @State private var tokenDraft = ""
     @State private var connectionMessage: String?
     @State private var rowsPresented = false
+    @State private var licensesPresented = false
 
     var body: some View {
         ZStack {
@@ -42,6 +44,12 @@ struct TVSettingsView: View {
                             }
                             Toggle("Sync watch history and profiles", isOn: $settings.syncEnabled)
                                 .disabled(settings.backendUrl.isEmpty)
+                            if settings.syncEnabled, !settings.backendUrl.isEmpty {
+                                Label("Send to TV  ·  \(receiver.displayName)", systemImage: "airplayvideo")
+                                    .font(VelvetFont.body(20, .medium))
+                                Text("Keep Velvet open while browsing. On your phone, tap Send to TV in the player.")
+                                    .font(VelvetFont.body(18)).foregroundStyle(VelvetColors.textSecondary)
+                            }
                         }.padding(34).frame(maxWidth: .infinity, alignment: .leading).background(panel)
                         VStack(alignment: .leading, spacing: 24) {
                             sectionTitle("Playback", icon: "play.rectangle")
@@ -72,6 +80,8 @@ struct TVSettingsView: View {
                             Text(profiles.activeProfile?.name ?? "Choose a profile").font(VelvetFont.display(30))
                             Button("Switch or manage profiles") { settings.profilePickerRequested = true }
                                 .buttonStyle(TVGlassButtonStyle())
+                            Button("Open source licenses") { licensesPresented = true }
+                                .buttonStyle(TVGlassButtonStyle())
                             Text("Apple TV · \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0")")
                                 .font(VelvetFont.body(18)).foregroundStyle(VelvetColors.textTertiary)
                         }.padding(34).frame(maxWidth: .infinity, alignment: .leading).background(panel)
@@ -81,6 +91,7 @@ struct TVSettingsView: View {
         }
         .ignoresSafeArea(edges: .horizontal)
         .onAppear { backendDraft = settings.backendUrl; tokenDraft = settings.syncToken }
+        .sheet(isPresented: $licensesPresented) { TVMediaLicenses() }
         .sheet(isPresented: $rowsPresented) { TVHomeRowsSettings() }
     }
 
@@ -166,5 +177,26 @@ private struct TVHomeRowsSettings: View {
         let seasonal = Set(container.tmdb.seasonalRowIds())
         let order = settings.rowOrder.filter { known.contains($0) && !disabled.contains($0) }
         return order + all.filter { seasonal.contains($0) && !order.contains($0) && !disabled.contains($0) }
+    }
+}
+
+private struct TVMediaLicenses: View {
+    @Environment(\.dismiss) private var dismiss
+    private let sections = ["Media-Licenses", "VLCKit-LICENSE", "Inter-OFL", "Outfit-OFL"].flatMap { name -> [String] in
+        guard let url = Bundle.main.url(forResource: name, withExtension: "txt"),
+              let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
+        return text.components(separatedBy: "\n\n").filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 20) {
+                Button("Done") { dismiss() }.buttonStyle(TVGlassButtonStyle())
+                ForEach(sections.indices, id: \.self) { index in
+                    Text(sections[index]).font(VelvetFont.body(21)).fixedSize(horizontal: false, vertical: true)
+                        .focusable()
+                }
+            }.padding(72)
+        }.onExitCommand { dismiss() }
     }
 }

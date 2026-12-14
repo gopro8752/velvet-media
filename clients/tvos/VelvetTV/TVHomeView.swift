@@ -34,6 +34,17 @@ struct TVHomeView: View {
 
 private struct TVHomeContent: View {
     @ObservedObject var vm: HomeViewModel
+    @EnvironmentObject private var profiles: ProfileStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var pastHero = false
+    @State private var initialFocusPlaced = false
+    @State private var pinnedHero: MediaItem?
+    private var featured: MediaItem? { pinnedHero ?? vm.hero }
+    private enum Control: Hashable {
+        case play, details, list, create, profile
+        case card(String?, MediaItem)
+    }
+    @FocusState private var focus: Control?
     @EnvironmentObject private var container: AppContainer
     @EnvironmentObject private var settings: SettingsStore
     @Query private var progressRows: [WatchProgress]
@@ -56,18 +67,18 @@ private struct TVHomeContent: View {
     private var continuing: [ContinueWatchingEntry] { progressRows.compactMap(ContinueWatchingEntry.init) }
     private var list: [MediaItem] { listRows.compactMap(HomeViewModel.mediaItem) }
 
-    var body: some View {
+    private var catalog: some View {
         ScrollView(.vertical) {
-            LazyVStack(alignment: .leading, spacing: 34) {
+            LazyVStack(alignment: .leading, spacing: 44) {
                 if !vm.allRowsFailed || !continuing.isEmpty || !list.isEmpty || !vm.generatedCategories.isEmpty {
-                    hero
+                    hero.id("home.hero")
                 }
                 if !continuing.isEmpty { continueRail }
                 if !list.isEmpty { mediaRail("My List", items: list) }
                 ForEach(vm.generatedCategories) { category in categoryRail(category) }
                 ForEach(vm.tmdbRows) { row in
                     if case let .loaded(items) = vm.rowStates[row.id], !items.isEmpty {
-                        mediaRail(row.title, items: items, landscape: row.style == .landscape)
+                        mediaRail(row.title, items: items, style: row.style, rowID: row.id)
                     }
                 }
                 if vm.allRowsFailed {
@@ -80,9 +91,56 @@ private struct TVHomeContent: View {
             }
             .padding(.bottom, 110)
         }
+        .coordinateSpace(name: "homeScroll")
         .scrollIndicators(.hidden)
         .scrollClipDisabled()
-        .ignoresSafeArea(edges: .horizontal)
+    }
+
+    var body: some View {
+        ScrollViewReader { scroll in
+            catalog.onChange(of: focus) { _, control in
+                switch control {
+                case .play, .details, .list:
+                    // Returning to a partially visible Play button must also
+                    // bring the title artwork all the way back into view.
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.22)) {
+                        scroll.scrollTo("home.hero", anchor: .top)
+                    }
+                case let .card(rowID, item):
+                    guard let rowID, rowID == vm.tmdbRows.first?.id,
+                          pinnedHero?.id != item.id || pinnedHero?.type != item.type else { return }
+                    pinnedHero = item
+                default: break
+                }
+            }
+        }
+        .background(alignment: .top) {
+            TVBackdrop(url: featured?.backdropUrl ?? featured?.posterUrl)
+                .frame(height: 778)
+                .overlay { heroTextScrim }
+                .id(featured?.backdropUrl ?? featured?.posterUrl)
+                .transition(.opacity)
+                .opacity(pastHero ? 0 : 1)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.3), value: pastHero)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: featured?.backdropUrl)
+        }
+        .overlay(alignment: .top) { topBar }
+        .ignoresSafeArea()
+        .task(id: pinnedHero.map { "\($0.type.rawValue):\($0.id)" }) {
+            // Like Shield, only the first discovery rail overrides rotation.
+            // Avoid requesting a fresh logo for every item in a fast swipe.
+            guard var item = pinnedHero else { return }
+            try? await Task.sleep(for: .milliseconds(180))
+            guard !Task.isCancelled,
+                  let details = try? await container.tmdb.details(id: item.id, type: item.type),
+                  !Task.isCancelled else { return }
+            item.logoUrl = details.item.logoUrl ?? item.logoUrl
+            item.backdropUrl = item.backdropUrl ?? details.item.backdropUrl
+            item.runtimeMinutes = details.item.runtimeMinutes ?? item.runtimeMinutes
+            item.overview = details.item.overview ?? item.overview
+            if !details.item.genres.isEmpty { item.genres = details.item.genres }
+            pinnedHero = item
+        }
         .navigationDestination(for: MediaItem.self) { TVDetailsView(item: $0) }
         .navigationDestination(item: $detailsItem) { TVDetailsView(item: $0) }
         .fullScreenCover(item: $presentation) { entry in
@@ -105,62 +163,172 @@ private struct TVHomeContent: View {
         .onDisappear { queueTask?.cancel(); queueTask = nil; queueLoading = false }
     }
 
-    private var hero: some View {
-        ZStack(alignment: .bottomLeading) {
-            TVBackdrop(url: vm.hero?.backdropUrl)
-            VStack(alignment: .leading, spacing: 20) {
-                HStack {
-                    Text("VELVET").font(VelvetFont.display(24, .semibold)).tracking(7)
-                        .foregroundStyle(.white.opacity(0.84))
-                    Spacer()
-                    Button { showComposer = true } label: {
-                        Label("Create category", systemImage: "plus")
-                    }.buttonStyle(TVGlassButtonStyle()).accessibilityIdentifier("home.createCategory")
-                }.focusSection()
-                Spacer(minLength: 28)
-                if let item = vm.hero {
-                    TVTitleArtwork(item: item, height: 120)
-                    TVMediaMetadata(item: item)
-                    if let overview = item.overview {
-                        Text(overview).font(VelvetFont.body(24))
-                            .foregroundStyle(VelvetColors.textPrimary.opacity(0.88))
-                            .lineLimit(2).frame(maxWidth: 840, alignment: .leading)
-                    }
-                    HStack(spacing: 22) {
-                        Button { presentation = TVPlaybackPresentation(target: vm.playTarget(for: item)) } label: {
-                            Label("Play", systemImage: "play.fill")
-                        }.buttonStyle(TVGlassButtonStyle(prominent: true))
-                        NavigationLink(value: item) { Label("Details", systemImage: "info.circle") }
-                            .buttonStyle(TVGlassButtonStyle()).accessibilityIdentifier("home.heroDetails")
-                        Button { vm.toggleMyList(item) } label: {
-                            Label(heroSaved(item) ? "In My List" : "My List", systemImage: heroSaved(item) ? "checkmark" : "plus")
-                        }.buttonStyle(TVGlassButtonStyle())
-                    }.padding(.top, 3)
-                } else {
-                    Text("A world worth watching.").font(VelvetFont.display(55, .semibold))
-                    Text("Your favorites, together.").font(VelvetFont.body(27)).foregroundStyle(VelvetColors.textSecondary)
+    // The synopsis can cross very bright artwork. Feather the contrast boost
+    // around the copy without darkening the title or the right-hand subject.
+    private var heroTextScrim: some View {
+        let ink = VelvetColors.background
+        return LinearGradient(stops: [
+            .init(color: ink.opacity(0.18), location: 0),
+            .init(color: ink.opacity(0.48), location: 0.32),
+            .init(color: ink.opacity(0.66), location: 0.53),
+            .init(color: .clear, location: 0.69)
+        ], startPoint: .leading, endPoint: .trailing)
+        .mask(LinearGradient(stops: [
+            .init(color: .clear, location: 0.17),
+            .init(color: .white, location: 0.38),
+            .init(color: .white, location: 0.55),
+            .init(color: .clear, location: 0.77)
+        ], startPoint: .top, endPoint: .bottom))
+        .allowsHitTesting(false)
+    }
+
+    private var topBar: some View {
+        HStack(spacing: 0) {
+            Spacer()
+            Text("VELVET").font(VelvetFont.display(40, .semibold)).tracking(12)
+                .foregroundStyle(VelvetColors.textPrimary)
+                .padding(.trailing, 36)
+            Button { showComposer = true } label: {
+                Image(systemName: "plus").font(.system(size: 30, weight: .medium))
+            }
+            .buttonStyle(TVHomeIconStyle())
+            .accessibilityLabel("Create category")
+            .accessibilityIdentifier("home.createCategory")
+            .focused($focus, equals: .create)
+            .overlay(alignment: .bottom) {
+                if focus == .create {
+                    Text("Create category").font(VelvetFont.body(22, .medium))
+                        .foregroundStyle(VelvetColors.textPrimary)
+                        .fixedSize().offset(y: 48).accessibilityHidden(true)
                 }
             }
-            .padding(.horizontal, TVLayout.edge)
-            .padding(.top, 16).padding(.bottom, 32)
+            if let profile = profiles.activeProfile {
+                Button { settings.profilePickerRequested = true } label: {
+                    Text(profile.initial).font(VelvetFont.display(28, .semibold))
+                        .foregroundStyle(VelvetColors.textPrimary)
+                        .frame(width: 64, height: 64)
+                        .background(Color(hex: profile.color.profileColorHex), in: RoundedRectangle(cornerRadius: 16))
+                }
+                .buttonStyle(TVHomeIconStyle(avatar: true))
+                .accessibilityLabel("Switch profile, \(profile.name)")
+                .accessibilityIdentifier("home.profile")
+                .focused($focus, equals: .profile)
+                .padding(.leading, 28)
+            }
         }
-        .frame(height: 640)
+        .padding(.horizontal, TVLayout.edge)
+        .padding(.top, 48).padding(.bottom, 24)
+        .background(VelvetColors.background.opacity(pastHero ? 0.93 : 0))
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: pastHero)
+        .focusSection()
+        .onMoveCommand(perform: pastHero || featured == nil ? nil : moveTopBarFocus)
+    }
+
+    private func moveTopBarFocus(_ direction: MoveCommandDirection) {
+        switch direction {
+        case .down: focus = .play
+        case .left where focus == .profile: focus = .create
+        case .right where focus == .create && profiles.activeProfile != nil: focus = .profile
+        default: break
+        }
+    }
+
+    // Match the Shield's 40dp safe margin and fixed artwork slot. Only the
+    // descriptive content crossfades, keeping Siri Remote focus on the actions.
+    private var hero: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if let item = featured {
+                heroSummary(item)
+                    .id("\(item.type.rawValue):\(item.id)")
+                    .transition(.opacity)
+                HStack(spacing: 20) {
+                    Button { presentation = TVPlaybackPresentation(target: vm.playTarget(for: item)) } label: {
+                        Label("Play", systemImage: "play.fill")
+                    }
+                    .buttonStyle(TVShieldButtonStyle(kind: .prominent))
+                    .accessibilityIdentifier("home.heroPlay")
+                    .focused($focus, equals: .play)
+                    NavigationLink(value: item) { Label("Details", systemImage: "info.circle") }
+                        .buttonStyle(TVShieldButtonStyle(kind: .outline))
+                        .accessibilityIdentifier("home.heroDetails")
+                        .focused($focus, equals: .details)
+                    Button { vm.toggleMyList(item) } label: {
+                        Label(heroSaved(item) ? "In My List" : "My List", systemImage: heroSaved(item) ? "checkmark" : "plus")
+                    }
+                    .buttonStyle(TVShieldButtonStyle(kind: .outline))
+                    .accessibilityIdentifier("home.heroList")
+                    .focused($focus, equals: .list)
+                }
+                .padding(.top, 28)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .focusSection()
+                .onAppear {
+                    guard !initialFocusPlaced else { return }
+                    initialFocusPlaced = true
+                    focus = .play
+                }
+            } else {
+                ProgressView().tint(VelvetColors.textSecondary)
+                    .frame(height: 442, alignment: .center)
+            }
+        }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.3), value: featured?.id)
+        .padding(.horizontal, TVLayout.edge)
+        .padding(.top, 80)
+        .padding(.bottom, 36)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .onGeometryChange(for: Bool.self) { geometry in
+            geometry.frame(in: .named("homeScroll")).minY < -320
+        } action: { pastHero = $0 }
+    }
+
+    private func heroSummary(_ item: MediaItem) -> some View {
+        let rating = item.rating.flatMap { $0 > 0 ? $0 : nil }
+        let runtime = item.runtimeMinutes.flatMap { $0 > 0 ? DetailsFormat.runtime($0) : nil }
+        let parts = [item.year, runtime].compactMap { $0 } + item.genres.prefix(2)
+        return VStack(alignment: .leading, spacing: 0) {
+            TVTitleArtwork(item: item, width: 810, height: 176)
+                .frame(height: 184, alignment: .bottom)
+            HStack(spacing: 0) {
+                if let rating {
+                    Text("★ " + String(format: "%.1f", rating)).foregroundStyle(VelvetColors.gold)
+                }
+                if !parts.isEmpty {
+                    Text((rating == nil ? "" : "  ·  ") + parts.joined(separator: "  ·  "))
+                }
+            }
+            .font(VelvetFont.body(28, .medium)).foregroundStyle(VelvetColors.textPrimary.opacity(0.83))
+            .shadow(color: VelvetColors.background.opacity(0.75), radius: 4, y: 2)
+            .lineLimit(1).frame(height: 36).padding(.top, 18)
+            Text(item.overview ?? "").font(VelvetFont.body(28))
+                .foregroundStyle(VelvetColors.textPrimary.opacity(0.88)).lineSpacing(5)
+                .shadow(color: VelvetColors.background.opacity(0.85), radius: 4, y: 2)
+                .lineLimit(2).frame(height: 82, alignment: .topLeading)
+                .padding(.top, 14)
+        }
+        .frame(maxWidth: 1018, alignment: .leading)
     }
 
     private func heroSaved(_ item: MediaItem) -> Bool {
         listRows.contains { $0.mediaId == item.id && $0.typeKey == item.type.rawValue }
     }
 
+    private func rowHeading(_ title: String) -> some View {
+        Text(title).font(VelvetFont.display(36, .medium))
+            .foregroundStyle(VelvetColors.textPrimary).lineLimit(1)
+            .frame(height: 48, alignment: .leading)
+    }
+
     private var continueRail: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            TVSectionHeader(title: "Continue Watching").padding(.horizontal, TVLayout.edge)
+        VStack(alignment: .leading, spacing: 20) {
+            rowHeading("Continue Watching").padding(.horizontal, TVLayout.edge)
             ScrollView(.horizontal) {
                 HStack(spacing: TVLayout.railGap) {
                     ForEach(continuing) { entry in
                         Button { presentation = TVPlaybackPresentation(target: entry.target) } label: {
-                            TVMediaCard(item: entry.item, landscape: true, subtitle: entry.label, progress: entry.progressFraction)
+                            TVMediaCard(item: entry.item, landscape: true, subtitle: entry.label, progress: entry.progressFraction, shield: true)
                         }
-                        .buttonStyle(TVCardButtonStyle())
+                        .buttonStyle(TVShieldCardStyle())
                         .contextMenu {
                             Button("Details", systemImage: "info.circle") { detailsItem = entry.item }
                             Button("Start over", systemImage: "arrow.counterclockwise") {
@@ -171,19 +339,24 @@ private struct TVHomeContent: View {
                             }
                         }
                     }
-                }.padding(.horizontal, TVLayout.edge - 9).padding(.vertical, 20)
+                }.padding(.horizontal, TVLayout.edge)
             }.scrollIndicators(.hidden).scrollClipDisabled()
         }.focusSection()
     }
 
-    private func mediaRail(_ title: String, items: [MediaItem], landscape: Bool = false) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            TVSectionHeader(title: title).padding(.horizontal, TVLayout.edge)
+    private func mediaRail(_ title: String, items: [MediaItem], style: RowStyle = .poster,
+                           rowID: String? = nil) -> some View {
+        VStack(alignment: .leading, spacing: 20) {
+            rowHeading(title).padding(.horizontal, TVLayout.edge)
             ScrollView(.horizontal) {
-                HStack(spacing: TVLayout.railGap) {
-                    ForEach(items, id: \.self) { item in
-                        NavigationLink(value: item) { TVMediaCard(item: item, landscape: landscape) }
-                            .buttonStyle(TVCardButtonStyle())
+                HStack(spacing: style == .top10 ? 40 : TVLayout.railGap) {
+                    ForEach(Array(items.enumerated()), id: \.element) { index, item in
+                        NavigationLink(value: item) {
+                            TVMediaCard(item: item, landscape: style == .landscape, shield: true,
+                                        rank: style == .top10 ? (item.rankInRow ?? index + 1) : nil)
+                        }
+                            .buttonStyle(TVShieldCardStyle())
+                            .focused($focus, equals: .card(rowID, item))
                             .accessibilityIdentifier("home.card.\(item.type.rawValue).\(item.id)")
                             .contextMenu {
                                 Button("Play", systemImage: "play.fill") {
@@ -194,22 +367,22 @@ private struct TVHomeContent: View {
                                 }
                             }
                     }
-                }.padding(.horizontal, TVLayout.edge - 9).padding(.vertical, 20)
+                }.padding(.horizontal, TVLayout.edge)
             }.scrollIndicators(.hidden).scrollClipDisabled()
         }.focusSection()
     }
 
     private func categoryRail(_ category: HomeCategory) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 22) {
-                TVSectionHeader(title: category.title)
+        VStack(alignment: .leading, spacing: 20) {
+            HStack(spacing: 32) {
+                rowHeading(category.title)
                 Spacer()
-                Button { start(category, shuffle: false) } label: { Label("Play all", systemImage: "play.fill") }
-                    .buttonStyle(TVGlassButtonStyle())
-                Button { start(category, shuffle: true) } label: { Label("Shuffle", systemImage: "shuffle") }
-                    .buttonStyle(TVGlassButtonStyle())
-                Button { deleteCategory = category } label: { Image(systemName: "trash") }
-                    .buttonStyle(TVGlassButtonStyle()).accessibilityLabel("Delete \(category.title)")
+                Button { start(category, shuffle: false) } label: { Text("Play all") }
+                    .buttonStyle(TVShieldButtonStyle())
+                Button { start(category, shuffle: true) } label: { Text("Shuffle") }
+                    .buttonStyle(TVShieldButtonStyle())
+                Button { deleteCategory = category } label: { Text("Delete") }
+                    .buttonStyle(TVShieldButtonStyle()).accessibilityLabel("Delete \(category.title)")
             }.padding(.horizontal, TVLayout.edge).focusSection()
             ScrollView(.horizontal) {
                 HStack(spacing: TVLayout.railGap) {
@@ -218,8 +391,8 @@ private struct TVHomeContent: View {
                             presentation = TVPlaybackPresentation(target: entry.season == nil ? vm.playTarget(for: entry.item) : entry.target)
                         } label: {
                             TVMediaCard(item: categoryArtwork(entry), landscape: true,
-                                        subtitle: entry.episodeLabel ?? entry.year)
-                        }.buttonStyle(TVCardButtonStyle())
+                                        subtitle: entry.episodeLabel, shield: true)
+                        }.buttonStyle(TVShieldCardStyle())
                         .contextMenu {
                             Button("Details", systemImage: "info.circle") { detailsItem = entry.item }
                             Button(vm.isInMyList(entry.item) ? "Remove from My List" : "Add to My List", systemImage: "plus") {
@@ -227,7 +400,7 @@ private struct TVHomeContent: View {
                             }
                         }
                     }
-                }.padding(.horizontal, TVLayout.edge - 9).padding(.vertical, 20)
+                }.padding(.horizontal, TVLayout.edge)
             }.scrollIndicators(.hidden).scrollClipDisabled()
         }.focusSection()
     }
@@ -265,5 +438,31 @@ private struct TVHomeContent: View {
                 if !Task.isCancelled { queueError = error.localizedDescription }
             }
         }
+    }
+}
+
+private struct TVHomeIconStyle: ButtonStyle {
+    var avatar = false
+    func makeBody(configuration: Configuration) -> some View {
+        TVHomeIconBody(configuration: configuration, avatar: avatar)
+    }
+}
+
+private struct TVHomeIconBody: View {
+    let configuration: ButtonStyleConfiguration
+    let avatar: Bool
+    @Environment(\.isFocused) private var focused
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: avatar ? 18 : 36)
+        configuration.label
+            .frame(width: 72, height: 72)
+            .foregroundStyle(focused ? VelvetColors.textPrimary : VelvetColors.textSecondary)
+            .background(avatar ? Color.clear : (focused ? VelvetColors.surfaceHighlight : VelvetColors.surface.opacity(0.55)), in: shape)
+            .overlay { shape.strokeBorder(.white.opacity(focused ? 1 : 0), lineWidth: 4) }
+            .shadow(color: .white.opacity(focused ? 0.3 : 0), radius: 24)
+            .scaleEffect(configuration.isPressed ? 0.96 : (focused ? 1.1 : 1))
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: focused)
     }
 }

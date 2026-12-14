@@ -28,6 +28,8 @@ private struct AudioStreams: StreamRepository {
     private let trueHD = "0123456789abcdef"
     private let alternate = "1111111111111111"
     private let aac = "2222222222222222"
+    private let surroundFallback = "4444444444444444"
+    private let failedProbe = "5555555555555555"
 
     private func track(_ id: Int, _ codec: String, _ language: String?, _ title: String, ordinal: Int = 0) -> PlayerTrack {
         PlayerTrack(id: id, name: title, codec: codec, language: language, channelCount: 8, audioOrdinal: ordinal)
@@ -36,7 +38,7 @@ private struct AudioStreams: StreamRepository {
         .init(url: URL(string: "http://127.0.0.1:18883/stream/" + id)!, title: "Audio fixture",
               quality: "1080p", sizeBytes: nil, sourceName: "Fixture", bingeGroup: nil, headers: [:])
     }
-    private func start(_ id: String) async throws -> PlayerViewModel {
+    private func start(_ id: String, fallback: String? = nil, localDecode: Bool = false) async throws -> PlayerViewModel {
         var probe = URLRequest(url: URL(string: "http://127.0.0.1:18883/health")!); probe.timeoutInterval = 2
         guard (try? await URLSession.shared.data(for: probe)) != nil else {
             throw XCTSkip("Run scripts/audio-player-fixture.py before native audio tests.")
@@ -48,9 +50,16 @@ private struct AudioStreams: StreamRepository {
         settings.syncEnabled = false
         let container = try ModelContainer(for: WatchProgress.self, WatchedEpisode.self, MyListItem.self, Profile.self,
             configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+        var options = [stream(id)]
+        if let fallback { options.append(stream(fallback)) }
         let model = PlayerViewModel(target: .init(mediaId: 999998, type: .movie), tmdb: AudioMetadata(),
-            streamRepo: AudioStreams(options: [stream(id)]), settings: settings,
+            streamRepo: AudioStreams(options: options), settings: settings,
             playback: PlaybackStore(container: container), companion: CompanionApi(settings: settings))
+        #if os(tvOS)
+        // These tests exercise the compatibility fallback separately from
+        // the on-device pipeline, including server refusal and cancellation.
+        model.preferLocalTrueHD = localDecode
+        #endif
         vm = model
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
@@ -99,12 +108,64 @@ private struct AudioStreams: StreamRepository {
         XCTAssertNil(AudioCompatibility.soundtrack(in: probe, matching: track(257, "trhd", "eng", "Wrong ordinal", ordinal: 0)))
     }
 
+    #if os(tvOS)
+    func testUntaggedTrueHDSwitchesDecoderWithoutChangingRelease() async throws {
+        let model = try await start(trueHD, localDecode: true)
+        for _ in 0..<300 {
+            if model.engine.isUsingDirectPlayer && model.engine.isPlayingNow && model.engine.positionMs > 250 { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertEqual(model.currentStreamUrl, stream(trueHD).url)
+        XCTAssertTrue(model.engine.isUsingDirectPlayer)
+        XCTAssertTrue(model.engine.isPlayingNow)
+        XCTAssertFalse(model.engine.hasCompatibleAudio)
+    }
+    #endif
+
+    func testTrueHDWithSameLanguageAC3UsesEmbeddedSurroundWithoutConversion() async throws {
+        let model = try await start(surroundFallback)
+        await waitUntil {
+            model.engine.audioTracks.count == 2 && model.engine.positionMs > 3000
+                && model.engine.isPlayingNow && (model.engine.player.media?.statistics.playedAudioBuffers ?? 0) > 10
+        }
+        let tracks = model.engine.audioTracks
+        XCTAssertTrue(tracks.first?.needsAudioCompatibility == true)
+        let selected = try XCTUnwrap(tracks.first { $0.id == model.engine.currentAudioTrackId })
+        XCTAssertEqual(selected.codec, "a52 ")
+        XCTAssertEqual(selected.channelCount, 6)
+        XCTAssertTrue(selected.isEnglish)
+        XCTAssertFalse(model.engine.hasCompatibleAudio)
+        XCTAssertEqual(model.currentStreamUrl, stream(surroundFallback).url)
+    }
+
+    #if os(tvOS)
+    func testFailedTrueHDConversionAutomaticallyAdvancesToAudibleRelease() async throws {
+        let model = try await start(failedProbe, fallback: aac)
+        await waitUntil { model.currentStreamUrl == self.stream(self.failedProbe).url && model.isPreparingAudioForPlayback }
+        await waitUntil {
+            model.currentStreamUrl == self.stream(self.aac).url && model.engine.isPlayingNow
+                && (model.engine.player.media?.statistics.playedAudioBuffers ?? 0) > 10
+        }
+        XCTAssertEqual(model.phase, .playing)
+        XCTAssertFalse(model.engine.hasCompatibleAudio)
+    }
+    #endif
+
+    func testFailedTrueHDConversionWithoutFallbackStopsSilentPlayback() async throws {
+        let model = try await start(failedProbe)
+        await waitUntil { model.isPreparingAudioForPlayback }
+        await waitUntil { model.phase == .error && !model.engine.isPlayingNow }
+    }
+
     func testTrueHDOnlySourceAutomaticallyPlaysAudioAndSeeksBothWays() async throws {
         let model = try await start(trueHD)
         await waitUntil { model.engine.hasCompatibleAudio && model.engine.positionMs > 3000 && model.engine.isPlayingNow }
         XCTAssertEqual(model.currentStreamUrl, stream(trueHD).url)
         XCTAssertEqual(model.phase, .playing)
         XCTAssertGreaterThan(model.engine.player.media!.statistics.playedAudioBuffers, 0)
+        let selected = try XCTUnwrap(model.engine.audioTracks.first { $0.id == model.engine.currentAudioTrackId })
+        XCTAssertTrue(["s16l", "araw"].contains(selected.codec ?? ""))
+        XCTAssertEqual(selected.channelCount, 2)
         XCTAssertEqual(model.audioOptions.count, 1) // Converted input is not a duplicate soundtrack.
         model.seek(toMs: 18000)
         await waitUntil { model.engine.positionMs >= 17500 }

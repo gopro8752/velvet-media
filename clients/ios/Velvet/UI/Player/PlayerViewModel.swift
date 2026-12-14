@@ -291,6 +291,63 @@ final class PlayerViewModel: ObservableObject {
     private var handoffGeneration = 0
     private var handoffHoldsPlayback = false
     private var handoffProgressSuspended = false
+    // A receiver may play the requested bytes while the phone still owns
+    // progress. Only a confirmed transfer allows history writes or failover.
+    private var receivingTransfer = false
+    #if os(tvOS)
+    private var receivedStream: StreamOption?
+    // Unknown file names can hide TrueHD. Once VLC identifies it, reopen
+    // that release on the local decoder. Never cycle between the two engines.
+    private var tvRoutes: [URL: TVPlaybackRoute] = [:]
+    var preferLocalTrueHD = true
+
+    private func retrySameSource(_ stream: StreamOption, using route: TVPlaybackRoute) {
+        let offset = pendingSeek?.positionMs ?? seekGrace?.targetMs ?? max(engine.positionMs, lastKnownPositionMs)
+        if offset > 0 { pendingSeek = PendingSeek(positionMs: offset, guardNearEnd: false) }
+        tvRoutes[stream.url] = route
+        play(stream: stream, startPlaying: !queueAutoAdvanceSuspended)
+    }
+
+    private var receivedPositionMs: Int64 = 0
+
+    /// Called synchronously by the host before the main-actor load task runs.
+    func receive(_ handoff: TVIncomingHandoff) {
+        guard phase == .loading, target == handoff.target else { return }
+        receivingTransfer = true
+        receivedStream = handoff.stream
+        receivedPositionMs = handoff.positionMs
+    }
+
+    var transferSeekPending: Bool { pendingSeek != nil || seekGrace != nil }
+
+    var transferPlaying: Bool {
+        phase == .playing && !isBuffering && !hostStopped && !tornDown &&
+        currentStream?.url == receivedStream?.url && engine.isPlayingNow &&
+        audioPreparationTask == nil && engine.durationMs > 0 &&
+        (!engine.usesAppleVideoPipeline || engine.isAppleVideoReady)
+    }
+
+    func confirmTransfer() {
+        guard receivingTransfer, let stream = receivedStream, !tornDown,
+              currentStream?.url == stream.url, let id = imdbId else { return }
+        receivingTransfer = false
+        receivedStream = nil
+        // Lookup is for the picker and subsequent recovery, never startup.
+        let season = curSeason, episode = curEpisode, generation = mediaGeneration
+        loadTask = Task { [weak self, streamRepo, target] in
+            let options = await streamRepo.streams(imdbId: id, type: target.type, season: season, episode: episode)
+            guard let self, !self.tornDown, !Task.isCancelled, generation == self.mediaGeneration else { return }
+            let alternatives = options.filter { $0.url.path != stream.url.path || $0.url.host != stream.url.host }
+            let sorted = streamRepo.sortStreams(alternatives, preferredQuality: self.settings.preferredQuality)
+            let (ranked, verdicts) = await self.applyEpisodeVerdicts(sorted, season: season, episode: episode)
+            guard !self.tornDown, !Task.isCancelled, generation == self.mediaGeneration else { return }
+            self.episodeVerdicts = verdicts
+            self.allResolvedStreams = [stream] + ranked
+            self.streams = self.allResolvedStreams.filter { !self.isBlocked($0) }
+            self.fallbackStreams = ranked.filter { !self.isBlocked($0) && $0.startupReadiness?.status != "unavailable" }
+        }
+    }
+    #endif
     private var unresolvedHandoffCancellations: [String: TVHandoffClient] = [:]
 
     private var tornDown = false
@@ -404,7 +461,7 @@ final class PlayerViewModel: ObservableObject {
             // computeResume then discards the freshly synced S2E5 row because
             // the identity no longer matches). Bounded wait; a no-op when sync
             // is off or already settled.
-            if queuePlayback == nil { await playback.awaitSyncSettled() }
+            if queuePlayback == nil && !receivingTransfer { await playback.awaitSyncSettled() }
             guard !tornDown else { return }
             if target.type == .show {
                 applyBlockedGroups(settings.blockedGroups(imdbId: imdbId))
@@ -417,6 +474,21 @@ final class PlayerViewModel: ObservableObject {
                 episodeLabel = Self.formatEpisodeLabel(season: ep?.season ?? s, episode: ep?.number ?? e, title: ep?.title)
             }
             guard !tornDown else { return }
+            #if os(tvOS)
+            if let exact = receivedStream {
+                guard !isBlocked(exact) else {
+                    showError("This source cannot play on this Apple TV.", canChoose: false)
+                    return
+                }
+                pendingSeek = receivedPositionMs > 0 ? PendingSeek(positionMs: receivedPositionMs, guardNearEnd: false) : nil
+                allResolvedStreams = [exact]
+                streams = [exact]
+                startTelemetry()
+                play(stream: exact)
+                resolveNextEagerly()
+                return
+            }
+            #endif
             pendingSeek = computeResume()
             startTelemetry()
             await startStreamsAndPlay()
@@ -633,8 +705,11 @@ final class PlayerViewModel: ObservableObject {
         // takes the latest URL (same as Android).
         if isShow { reportPlayAndWatchForIntro(stream) }
         let mediaURL = StreamLookahead.attributedMediaURL(stream.url, backend: settings.syncUrl, sessionId: telemetry.sessionId)
+        #if os(tvOS)
+        engine.tvRouteOverride = tvRoutes[stream.url]
+        #endif
         engine.setMedia(url: mediaURL, headers: stream.headers,
-                        hardwareDecoding: settings.hardwareDecoding)
+                        hardwareDecoding: settings.hardwareDecoding, sourceTitle: stream.title)
         // Only now can the OLD item no longer emit ENDED — re-arming any earlier
         // (e.g. at the top of swapToEpisode) lets a late ENDED corrupt the new
         // episode's watched-state while streams are still being fetched.
@@ -837,6 +912,24 @@ final class PlayerViewModel: ObservableObject {
     private func handlePlayerError(allowInPlaceRetry: Bool = true) {
         guard !tornDown, !queueTransitionStarted, !hostStopped,
               !handoffHoldsPlayback, !handoffProgressSuspended else { return }
+        #if os(tvOS)
+        if !swapping, !sourceEstablished, let stream = currentStream, engine.usesAppleVideoPipeline {
+            if !engine.isUsingDirectPlayer {
+                // Even a file named .mp4 can actually be a Matroska remux.
+                retrySameSource(stream, using: .direct)
+                return
+            } else if StreamTags.hdrRank(stream.title) != 3, tvRoutes[stream.url] != .vlc {
+                // Keep the original release if local audio conversion is
+                // unavailable. Only VLC uses the server compatibility track.
+                retrySameSource(stream, using: .vlc)
+                return
+            }
+        }
+        #endif
+        if receivingTransfer {
+            showError("The transferred stream could not start on this TV.", canChoose: false)
+            return
+        }
         // A late `.error` from the OLD media while swapToEpisode is in flight
         // (fallbackStreams already cleared, new streams still resolving) would
         // otherwise take the terminal branch and flash the error screen over the
@@ -1580,7 +1673,7 @@ final class PlayerViewModel: ObservableObject {
     /// the cross-device hand-off depends on, and iOS may suspend us right after.
     func saveProgressNow(flushSync: Bool = false) {
         // Queues must not add, update, remove or sync normal Continue Watching.
-        guard queuePlayback == nil, !handoffProgressSuspended else { return }
+        guard queuePlayback == nil, !handoffProgressSuspended, !receivingTransfer else { return }
         // handleEnded already finished this title and REMOVED the Continue
         // Watching row — a dismiss-time save here would upsert it right back
         // (durations VLC never resolved make the >=95% check unreachable).
@@ -1758,7 +1851,7 @@ final class PlayerViewModel: ObservableObject {
     /// (awaitNextEpisode) and may race an episode swap.
     private func persistProgress(positionMs: Int64, durationMs: Int64,
                                  season: Int?, episode: Int?, episodeMeta: Episode?) async {
-        guard queuePlayback == nil, !handoffProgressSuspended else { return }
+        guard queuePlayback == nil, !handoffProgressSuspended, !receivingTransfer else { return }
         guard details != nil else { return }
         guard positionMs >= 5_000 else { return }
         if durationMs > 0 && positionMs >= durationMs * 95 / 100 {
@@ -1799,7 +1892,7 @@ final class PlayerViewModel: ObservableObject {
 
     private func upsertRow(season: Int?, episode: Int?, episodeTitle: String?,
                            positionMs: Int64, durationMs: Int64, still: URL?) {
-        guard queuePlayback == nil, !handoffProgressSuspended else { return }
+        guard queuePlayback == nil, !handoffProgressSuspended, !receivingTransfer else { return }
         let item = details?.item
         playback.upsertProgress(
             mediaId: target.mediaId,
@@ -1820,7 +1913,7 @@ final class PlayerViewModel: ObservableObject {
 
     /// Explicit (season, episode) — callers snapshot the identity at the call site.
     private func markWatched(season: Int?, episode: Int?) {
-        guard queuePlayback == nil, !handoffProgressSuspended else { return }
+        guard queuePlayback == nil, !handoffProgressSuspended, !receivingTransfer else { return }
         if markedWatched { return }
         guard let s = season, let e = episode else { return }
         guard target.type == .show else { return }
@@ -1931,7 +2024,7 @@ final class PlayerViewModel: ObservableObject {
     }
 
     private func maybeTriggerUpNext(pos: Int64, dur: Int64) {
-        guard !handoffHoldsPlayback, !handoffProgressSuspended else { return }
+        guard !receivingTransfer, !handoffHoldsPlayback, !handoffProgressSuspended else { return }
         if let queuePlayback {
             guard !queueTransitionStarted, phase == .playing, dur > 0,
                   let next = queuePlayback.next else { return }
@@ -2043,6 +2136,10 @@ final class PlayerViewModel: ObservableObject {
         // handling it would mark the not-yet-played episode watched and advance
         // progress to ep+2.
         if swapping || tornDown || queueTransitionStarted || handoffHoldsPlayback || handoffProgressSuspended { return }
+        if receivingTransfer {
+            showError("The stream ended before the transfer finished.", canChoose: false)
+            return
+        }
         if endedHandled { return }
         endedHandled = true
         if let queuePlayback {
@@ -2311,9 +2408,21 @@ final class PlayerViewModel: ObservableObject {
     private func refreshTracks() {
         guard phase == .playing, !swapping, !tornDown else { return }
         #if os(tvOS)
-        if engine.videoCodecs.contains(where: TVVideoCompatibility.isDolbyCodec) {
-            handlePlayerError(allowInPlaceRetry: false)
-            return
+        if !engine.usesAppleVideoPipeline, let stream = currentStream {
+            let dolby = engine.videoCodecs.contains(where: TVVideoCompatibility.isDolbyCodec)
+            if dolby && (!TVVideoCompatibility.connectedDisplay.dolbyVision || tvRoutes[stream.url] == .vlc) {
+                handlePlayerError(allowInPlaceRetry: false)
+                return
+            }
+            if tvRoutes[stream.url] == nil {
+                let tracks = engine.audioTracks.filter { !$0.isAlternateDescription }
+                let main = tracks.first(where: \.isEnglish)
+                    ?? tracks.first(where: { $0.id == engine.currentAudioTrackId }) ?? tracks.first
+                if dolby || (preferLocalTrueHD && main?.needsAudioCompatibility == true) {
+                    retrySameSource(stream, using: .direct)
+                    return
+                }
+            }
         }
         #endif
         externalAudioTrackIds.formUnion(engine.compatibleAudioTrackIds)
@@ -2432,6 +2541,15 @@ final class PlayerViewModel: ObservableObject {
                 guard !self.tornDown, self.audioPreparationGeneration == generation,
                       self.phase == .playing, !self.swapping, self.curSeason == identity.0, self.curEpisode == identity.1,
                       self.currentStream?.url == stream.url else { return }
+                #if os(tvOS)
+                // A failed audio-only conversion must not leave Apple TV
+                // playing silently. A transfer must fail back to the sender
+                // before the receiver is allowed to try a different source.
+                if self.receivingTransfer || !self.fallbackStreams.isEmpty {
+                    self.handlePlayerError(allowInPlaceRetry: false)
+                    return
+                }
+                #endif
                 self.showError(AudioCompatibility.Failure.unavailable.localizedDescription, canChoose: true)
             }
         }
@@ -2453,7 +2571,11 @@ final class PlayerViewModel: ObservableObject {
         }
         let currentAudio = engine.currentAudioTrackId
         audioOptions = engine.audioTracks.filter { !externalAudioTrackIds.contains($0.id) }.map {
-            TrackOption(index: $0.id, label: $0.name,
+            var name = $0.name
+            #if os(tvOS)
+            if compatibleAudioSlaves[$0.id] == currentAudio { name += " · Stereo PCM" }
+            #endif
+            return TrackOption(index: $0.id, label: name,
                 selected: $0.id == currentAudio || compatibleAudioSlaves[$0.id] == currentAudio)
         }
     }

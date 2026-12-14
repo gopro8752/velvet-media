@@ -6,16 +6,58 @@ import json, re, subprocess, tempfile, time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from threading import Lock
+from urllib.parse import parse_qs, urlsplit
 
 PORT = 18886
 MEDIA = Path(__file__).resolve().parents[2] / 'ios/Tests/VelvetTests/handoff-fixture.mp4'
 HLS = None
+STREAM_ID = '0123456789abcdef'
+TRANSFER_PATH = '/stream/' + STREAM_ID
+handoff_lock = Lock()
+handoff = {}
 OVERVIEW = ('A quiet signal from a distant planet brings a crew of explorers together. '
             'They follow the stars through a universe of impossible discoveries, learning that the greatest adventure is finding their way home. ')
 
 def timestamp(value):
     return datetime.fromtimestamp(value, timezone.utc).isoformat().replace('+00:00','Z')
+
+def handoff_request(path, body):
+    # The test driver queues a synthetic phone transfer. The receiver uses the
+    # normal v2 routes and must fetch the extensionless stream before acking.
+    with handoff_lock:
+        if path == '/fixture/handoff':
+            handoff.update(id=body['id'], positionMs=body['positionMs'], state='pending', exactRead=False)
+            return dict(queued=True)
+        expiry = int(time.time() * 1000) + 120_000
+        if path == '/handoff/presence':
+            if body['available']:
+                handoff['receiver'] = body
+            elif handoff.get('receiver', {}).get('sessionId') == body['sessionId']:
+                handoff.pop('receiver', None)
+            return dict(protocolVersion=2, accepted=True, expiresAt=expiry)
+        receiver = handoff.get('receiver', {})
+        matches = all(body.get(k) and body[k] == receiver.get(k) for k in ('deviceId','sessionId'))
+        if path == '/handoff/v2/claim':
+            if not matches or handoff.get('state') != 'pending':
+                return dict(protocolVersion=2, handoff=None)
+            handoff['state'] = 'claimed'
+            payload = dict(id=handoff['id'], profileId=receiver['profileId'], mediaId=999001,
+                           type='movie', positionMs=handoff['positionMs'], title='Velvet Test Movie',
+                           sourceHint=dict(streamId=STREAM_ID, title='Exact.1080p.AAC-FIXTURE', sourceName='Fixture'),
+                           playbackPath=TRANSFER_PATH, expiresAt=expiry)
+            return dict(protocolVersion=2, handoff=payload)
+        if not handoff.get('id') or body.get('id') != handoff['id']:
+            return {}
+        if path == '/handoff/v2/ack':
+            accepted = matches and handoff['state'] in ('claimed', body['state'])
+            if accepted:
+                handoff['state'] = body['state']
+        status = dict(protocolVersion=2, id=handoff['id'], state=handoff['state'],
+                      expiresAt=expiry, exactRead=handoff['exactRead'])
+        if path == '/handoff/v2/ack':
+            return dict(protocolVersion=2, accepted=accepted, status=status)
+        return status
 
 def channels():
     return [dict(id=f'fixture-{i}',name='Velvet One' if i == 1 else f'Velvet {i}', number=str(i), group='Entertainment') for i in range(1,16)]
@@ -48,7 +90,11 @@ class Handler(BaseHTTPRequestHandler):
         raw=self.rfile.read(min(int(self.headers.get('Content-Length',0)), 1048576))
         body=json.loads(raw) if raw else {}
         path=urlsplit(self.path).path
+        if path in ('/fixture/handoff', '/handoff/presence', '/handoff/v2/claim', '/handoff/v2/ack'):
+            return self.send(handoff_request(path, body))
         if path == '/live/tune':
+            if body.get('channelId') == 'fixture-2':
+                return self.send({'error':'Update Velvet to play native Spectrum channels on this device'},426)
             channel=next((c for c in channels() if c['id']==body.get('channelId')),None)
             return self.send(live_session(channel) if channel else {'error':'Unknown fixture channel'},200 if channel else 404)
         if path == '/sports/tune':
@@ -60,6 +106,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = urlsplit(self.path).path
         if path == '/health': return self.send({'fixture':'velvet-tvos-ui'})
+        if path == '/handoff/v2/status':
+            return self.send(handoff_request(path, dict(id=parse_qs(urlsplit(self.path).query).get('id',[''])[0])))
         if path.startswith('/metadata/tmdb/'):
             endpoint = path.removeprefix('/metadata/tmdb/')
             if re.fullmatch(r'tv/\d+/season/\d+', endpoint):
@@ -72,7 +120,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.send({'page':1,'total_pages':1,'results':[item('tv' in endpoint),item(True),item(False,999003)]})
         if path.startswith('/stream/') and path.endswith('.json'):
             return self.send({'streams':[{'url':f'http://127.0.0.1:{PORT}/media.mp4','title':'Velvet.Test.1080p.AAC-FIXTURE','name':'Local fixture','behaviorHints':{'bingeGroup':'fixture'}}]})
-        if path == '/media.mp4':
+        if path in ('/media.mp4', TRANSFER_PATH):
+            if path == TRANSFER_PATH and self.command == 'GET':
+                with handoff_lock:
+                    if handoff.get('state') == 'claimed':
+                        handoff['exactRead'] = True
             data=MEDIA.read_bytes(); start=0; end=len(data)-1
             match=re.fullmatch(r'bytes=(\d+)-(\d*)', self.headers.get('Range',''))
             if match:

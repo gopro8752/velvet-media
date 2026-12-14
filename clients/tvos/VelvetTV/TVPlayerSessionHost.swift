@@ -6,12 +6,14 @@ import UIKit
 /// gets a fresh player and cache namespace before resolving a different show.
 struct TVPlayerSessionHost: View {
     let target: PlayTarget
+    let transfer: TVIncomingHandoff?
     @EnvironmentObject private var container: AppContainer
     @Environment(\.dismiss) private var dismiss
     @State private var cursor: CategoryQueueCursor?
     @State private var prefetched: CategoryQueuePrefetch?
 
-    init(target: PlayTarget, queue: HomeCategory? = nil) {
+    init(target: PlayTarget, queue: HomeCategory? = nil, transfer: TVIncomingHandoff? = nil) {
+        self.transfer = transfer
         self.target = target
         _cursor = State(initialValue: queue.map(CategoryQueueCursor.init))
     }
@@ -28,7 +30,7 @@ struct TVPlayerSessionHost: View {
                            onQueueHealthy: { self.cursor?.noteHealthy(expectedID: cursor.id, expectedIndex: cursor.index) })
                     .id(cursor.id)
             } else if cursor == nil {
-                TVPlayerView(target: target)
+                TVPlayerView(target: target, transfer: transfer)
             } else {
                 ZStack {
                     Color.black.ignoresSafeArea()

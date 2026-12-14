@@ -11,6 +11,49 @@ final class TVPlayerUITests: XCTestCase {
         app.launchEnvironment["VELVET_UI_FIXTURE"] = "http://127.0.0.1:18886"
     }
 
+    func testHandoffReceivesExactStreamAndAcknowledgesAfterSeeking() async throws {
+        app.launchEnvironment["VELVET_HANDOFF_FIXTURE"] = "1"
+        app.launch()
+        XCTAssertTrue(app.buttons["home.heroDetails"].waitForExistence(timeout: 20))
+
+        // A synthetic phone requests a 37s resume. Ordinary fixture discovery
+        // returns /media.mp4, so a successful /stream/<id> read proves identity.
+        let base = try XCTUnwrap(app.launchEnvironment["VELVET_UI_FIXTURE"])
+        let id = UUID().uuidString
+        var request = URLRequest(url: URL(string: base + "/fixture/handoff")!)
+        request.httpMethod = "POST"
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["id": id, "positionMs": 37_000])
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let (body, _) = try await URLSession.shared.data(for: request)
+        let queued = try JSONSerialization.jsonObject(with: body) as? [String: Bool]
+        XCTAssertEqual(queued?["queued"], true)
+
+        let status = URLRequest(url: URL(string: base + "/handoff/v2/status?id=" + id)!,
+                                cachePolicy: .reloadIgnoringLocalCacheData)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(25))
+        while ContinuousClock.now < deadline {
+            let (data, _) = try await URLSession.shared.data(for: status)
+            let response = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+            XCTAssertEqual(response["id"] as? String, id)
+            let state = response["state"] as? String
+            if state == "started" {
+                XCTAssertEqual(response["exactRead"] as? Bool, true)
+                remote.press(.playPause)
+                let timeline = app.buttons["Playback position"]
+                XCTAssertTrue(timeline.waitForExistence(timeout: 5))
+                let position = try XCTUnwrap(timeline.value as? String)
+                XCTAssertTrue(position.range(of: #"^0:(3[5-9]|4[0-9]|5[0-5])$"#, options: .regularExpression) != nil,
+                              "Expected playback near the transferred 0:37, got \(position).")
+                remote.press(.menu)
+                XCTAssertTrue(app.buttons["home.heroDetails"].waitForExistence(timeout: 10))
+                return
+            }
+            XCTAssertTrue(state == "pending" || state == "claimed", "Unexpected handoff outcome \(state ?? "unknown").")
+            try await Task.sleep(for: .milliseconds(250))
+        }
+        XCTFail("Apple TV never acknowledged the exact-stream handoff.")
+    }
+
     func testRemotePlaybackControlsSourcesAndTracksThenReturnToBrowsing() throws {
         app.launchArguments = ["-VelvetDeepLink", "velvet://play/movie/999001"]
         app.launch()

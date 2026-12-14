@@ -70,8 +70,7 @@ private final class NativePlayerLifetime: NSObject {
     }
 }
 
-/// A single embedded track (audio or subtitle) as VLC reports it.
-/// `id` is the VLC track id used for selection (NOT a list position).
+/// A single embedded track. Its ID is scoped to the active playback engine.
 struct PlayerTrack: Hashable {
     let id: Int
     let name: String
@@ -121,11 +120,18 @@ enum MobileAudioSelection {
             guard let language = PlayerTrack.languageKey(desired.language) else { return false }
             return PlayerTrack.languageKey(candidate.language) == language
         }
+        #if os(tvOS)
+        // When the main soundtrack is TrueHD, prefer surround over a stereo
+        // alternate. Equal channel counts keep the original track order.
+        return sameLanguage.filter { !$0.needsAudioCompatibility }
+            .max { ($0.channelCount ?? 0) < ($1.channelCount ?? 0) } ?? desired
+        #else
         return sameLanguage.first(where: { !$0.needsAudioCompatibility }) ?? desired
+        #endif
     }
 }
 
-/// Thin @MainActor wrapper around VLCMediaPlayer (MobileVLCKit 3.x).
+/// Common controls for VLC and the native tvOS Dolby Vision path.
 /// Owns the player and the drawable UIView; the view model drives it.
 /// VLC delegate callbacks can arrive on arbitrary threads — they hop to the
 /// main actor before reaching `onStateChanged` / `onTimeChanged`.
@@ -133,6 +139,13 @@ enum MobileAudioSelection {
 final class PlayerEngine: NSObject, ObservableObject {
 
     private(set) var player = VLCMediaPlayer()
+    #if os(tvOS)
+    private var appleVideo: (any TVPlaybackBackend)?
+    var isUsingDirectPlayer: Bool { appleVideo is TVDirectPlayer }
+    var tvRouteOverride: TVPlaybackRoute?
+    var usesAppleVideoPipeline: Bool { appleVideo != nil }
+    var isAppleVideoReady: Bool { appleVideo?.isReadyForDisplay == true }
+    #endif
 
     /// The drawable host. `PlayerVideoSurface` mounts this in SwiftUI.
     let videoView: UIView = {
@@ -165,12 +178,29 @@ final class PlayerEngine: NSObject, ObservableObject {
     /// hardwareDecoding == false adds the colon-prefixed per-media option
     /// ":avcodec-hw=none" (VLCMedia.h documents addOption as taking VLC
     /// command-line option strings; per-media options use the ":" prefix).
-    func setMedia(url: URL, headers: [String: String], hardwareDecoding: Bool) {
+    func setMedia(url: URL, headers: [String: String], hardwareDecoding: Bool, sourceTitle: String? = nil) {
         // Backstop: a late-running view-model task must never restart playback
         // on a torn-down engine (audio with no UI after the screen is gone).
         guard !tornDown else { return }
         replacePlayer()
         nativeAudioIdsBeforeSlave = nil
+        #if os(tvOS)
+        // Never submit a known DV bitstream to VLC 3's SDR renderer, even
+        // for a direct handoff or manually selected source.
+        let route = tvRouteOverride ?? TVPlaybackRoute.select(sourceTitle ?? "")
+        if route != .vlc {
+            player.delegate = nil
+            player.drawable = nil
+            let state: (VLCMediaPlayerState) -> Void = { [weak self] in self?.onStateChanged?($0) }
+            let time: () -> Void = { [weak self] in self?.onTimeChanged?() }
+            if route == .direct {
+                appleVideo = TVDirectPlayer(url: url, headers: headers, host: videoView, onState: state, onTime: time)
+            } else {
+                appleVideo = TVDolbyVisionPlayer(url: url, headers: headers, host: videoView, onState: state, onTime: time)
+            }
+            return
+        }
+        #endif
         let media = VLCMedia(url: url)
         if !hardwareDecoding {
             media.addOption(":avcodec-hw=none")
@@ -207,6 +237,10 @@ final class PlayerEngine: NSObject, ObservableObject {
     /// NativePlayerLifetime also protects against queued VLCKit blocks being
     /// the retired wrapper's final owner after this utility closure returns.
     private func replacePlayer() {
+        #if os(tvOS)
+        appleVideo?.teardown()
+        appleVideo = nil
+        #endif
         let retired = player
         retired.delegate = nil
         retired.drawable = nil
@@ -228,23 +262,54 @@ final class PlayerEngine: NSObject, ObservableObject {
 
     func play() {
         guard !tornDown else { return }
+        #if os(tvOS)
+        if let appleVideo { return appleVideo.play() }
+        #endif
         player.play()
     }
 
-    func pause() { player.pause() }
+    func pause() {
+        #if os(tvOS)
+        if let appleVideo { return appleVideo.pause() }
+        #endif
+        player.pause()
+    }
 
-    var stateNow: VLCMediaPlayerState { player.state }
-    var isPlayingNow: Bool { player.isPlaying }
+    var stateNow: VLCMediaPlayerState {
+        #if os(tvOS)
+        if let appleVideo { return appleVideo.stateNow }
+        #endif
+        return player.state
+    }
+    var isPlayingNow: Bool {
+        #if os(tvOS)
+        if let appleVideo { return appleVideo.isPlayingNow }
+        #endif
+        return player.isPlaying
+    }
 
     /// Current position in milliseconds (VLCTime.value is ms).
-    var positionMs: Int64 { player.time.value?.int64Value ?? 0 }
+    var positionMs: Int64 {
+        #if os(tvOS)
+        if let appleVideo { return appleVideo.positionMs }
+        #endif
+        return player.time.value?.int64Value ?? 0
+    }
 
     /// Media length in milliseconds; 0 until VLC has determined it.
-    var durationMs: Int64 { player.media?.length.value?.int64Value ?? 0 }
+    var durationMs: Int64 {
+        #if os(tvOS)
+        if let appleVideo { return appleVideo.durationMs }
+        #endif
+        return player.media?.length.value?.int64Value ?? 0
+    }
 
     /// Seek via the position fraction — the reliable path for network streams
     /// in VLC 3.x. Falls back to absolute time when the duration is unknown.
     func seek(toMs ms: Int64, durationMs: Int64) {
+        #if os(tvOS)
+        if let appleVideo { return appleVideo.seek(toMs: ms) }
+        #endif
         if durationMs > 0 {
             let fraction = Double(ms) / Double(durationMs)
             player.position = Float(min(max(fraction, 0.0), 1.0))
@@ -258,6 +323,9 @@ final class PlayerEngine: NSObject, ObservableObject {
     /// Embedded audio tracks. VLC includes a "Disabled" fake entry (id -1) in
     /// both the names and indexes arrays — it is dropped here.
     var audioTracks: [PlayerTrack] {
+        #if os(tvOS)
+        if let appleVideo { return appleVideo.audioTracks }
+        #endif
         let metadata = (player.media?.tracksInformation ?? []).compactMap { $0 as? [String: Any] }
             .filter { ($0[VLCMediaTracksInformationType] as? String) == VLCMediaTracksInformationTypeAudio }
         return tracks(names: player.audioTrackNames, ids: player.audioTrackIndexes).map { track in
@@ -277,7 +345,10 @@ final class PlayerEngine: NSObject, ObservableObject {
     }
 
     var videoCodecs: [String] {
-        (player.media?.tracksInformation ?? []).compactMap { raw in
+        #if os(tvOS)
+        if let appleVideo { return appleVideo.videoCodecs }
+        #endif
+        return (player.media?.tracksInformation ?? []).compactMap { raw in
             guard let info = raw as? [String: Any],
                   (info[VLCMediaTracksInformationType] as? String) == VLCMediaTracksInformationTypeVideo,
                   let code = (info[VLCMediaTracksInformationCodec] as? NSNumber)?.uint32Value else { return nil }
@@ -286,13 +357,29 @@ final class PlayerEngine: NSObject, ObservableObject {
     }
 
     var subtitleTracks: [PlayerTrack] {
-        tracks(names: player.videoSubTitlesNames, ids: player.videoSubTitlesIndexes)
+        #if os(tvOS)
+        if let appleVideo { return appleVideo.subtitleTracks }
+        #endif
+        return tracks(names: player.videoSubTitlesNames, ids: player.videoSubTitlesIndexes)
     }
 
-    var currentAudioTrackId: Int { Int(player.currentAudioTrackIndex) }
-    var currentSubtitleTrackId: Int { Int(player.currentVideoSubTitleIndex) }
+    var currentAudioTrackId: Int {
+        #if os(tvOS)
+        if let appleVideo { return appleVideo.currentAudioTrackId }
+        #endif
+        return Int(player.currentAudioTrackIndex)
+    }
+    var currentSubtitleTrackId: Int {
+        #if os(tvOS)
+        if let appleVideo { return appleVideo.currentSubtitleTrackId }
+        #endif
+        return Int(player.currentVideoSubTitleIndex)
+    }
 
     func selectAudioTrack(id: Int) {
+        #if os(tvOS)
+        if let appleVideo { return appleVideo.selectAudioTrack(id: id) }
+        #endif
         player.currentAudioTrackIndex = Int32(id)
     }
 
@@ -300,6 +387,9 @@ final class PlayerEngine: NSObject, ObservableObject {
     /// 3.x. Its FFmpeg demuxer does; explicitly select it so the original video
     /// and converted soundtrack stay on the same timeline after any seek.
     func addCompatibleAudio(url: URL) -> Bool {
+        #if os(tvOS)
+        if appleVideo != nil { return false }
+        #endif
         guard !tornDown, let scheme = url.scheme?.lowercased(),
               ["http", "https"].contains(scheme),
               let separator = url.absoluteString.range(of: "://") else { return false }
@@ -314,6 +404,9 @@ final class PlayerEngine: NSObject, ObservableObject {
 
     /// Pass -1 to turn subtitles off.
     func selectSubtitleTrack(id: Int) {
+        #if os(tvOS)
+        if let appleVideo { return appleVideo.selectSubtitleTrack(id: id) }
+        #endif
         player.currentVideoSubTitleIndex = Int32(id)
     }
 
@@ -337,6 +430,10 @@ final class PlayerEngine: NSObject, ObservableObject {
     func teardown() {
         guard !tornDown else { return }
         tornDown = true
+        #if os(tvOS)
+        appleVideo?.teardown()
+        appleVideo = nil
+        #endif
         onStateChanged = nil
         onTimeChanged = nil
         player.delegate = nil
@@ -375,7 +472,7 @@ extension PlayerEngine: VLCMediaPlayerDelegate {
     }
 }
 
-/// Hosts the VLC drawable view in SwiftUI. The engine keeps ownership; this
+/// Hosts the video view in SwiftUI. The engine keeps ownership; this
 /// representable only mounts/unmounts the same UIView instance.
 struct PlayerVideoSurface: UIViewRepresentable {
     let engine: PlayerEngine

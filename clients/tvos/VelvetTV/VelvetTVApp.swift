@@ -22,7 +22,7 @@ struct VelvetTVApp: App {
         if let raw = ProcessInfo.processInfo.environment["VELVET_UI_FIXTURE"],
            let url = URL(string: raw), ["127.0.0.1", "localhost"].contains(url.host ?? "") {
             container.settings.setBackendUrl(raw)
-            container.settings.syncEnabled = false
+            container.settings.syncEnabled = ProcessInfo.processInfo.environment["VELVET_HANDOFF_FIXTURE"] == "1"
             container.settings.syncToken = ""
             container.settings.rowOrder = ["popular_now", "trending_shows"]
         }
@@ -53,6 +53,28 @@ struct TVRootView: View {
     @State private var details: MediaItem?
     @State private var pendingLink: TVDeepLink?
     @State private var handledLaunch = false
+    @StateObject private var receiver = TVHandoffReceiverService()
+    @State private var received: TVIncomingHandoff?
+    @State private var browsing = false
+
+    private var canReceive: Bool {
+        phase == .active && !needsProfile && play == nil && details == nil &&
+            (browsing || received != nil)
+    }
+
+    private func updateReceiver() {
+        receiver.update(active: canReceive, settings: settings)
+    }
+
+    private func presentTransfer(_ item: TVIncomingHandoff?) {
+        guard let item else { received = nil; return }
+        guard canReceive, profiles.profile(id: item.profileId) != nil else {
+            receiver.fail(id: item.id)
+            return
+        }
+        settings.activeProfileId = item.profileId
+        received = item
+    }
 
     private var needsProfile: Bool {
         settings.profilePickerRequested || (!settings.profileChosenThisLaunch &&
@@ -60,24 +82,28 @@ struct TVRootView: View {
     }
 
     var body: some View {
-        TabView(selection: $tab) {
-            NavigationStack { TVHomeView() }
-                .tabItem { Label("Home", systemImage: "house.fill") }.tag(TVTab.home)
-            NavigationStack { TVSearchView() }
-                .tabItem { Label("Search", systemImage: "magnifyingglass") }.tag(TVTab.search)
-            NavigationStack { TVLiveTVView() }
-                .tabItem { Label("Live TV", systemImage: "tv") }.tag(TVTab.live)
-            NavigationStack { TVSportsView() }
-                .tabItem { Label("Live Sports", systemImage: "sportscourt") }.tag(TVTab.sports)
-            NavigationStack { TVSettingsView() }
-                .tabItem { Label("Settings", systemImage: "gearshape") }.tag(TVTab.settings)
-        }
+        TVNavigationShell(tab: $tab)
         .background(VelvetColors.background.ignoresSafeArea())
+        .onAppear { browsing = true }
+        .onDisappear { browsing = false }
+        .fullScreenCover(item: $received, onDismiss: {
+            if let item = receiver.incoming { receiver.dismiss(id: item.id) }
+            updateReceiver()
+        }) { item in
+            TVPlayerSessionHost(target: item.target, transfer: item)
+        }
         .fullScreenCover(isPresented: Binding(get: { needsProfile }, set: { _ in }), onDismiss: drainPendingLink) {
             TVProfilePickerView()
         }
         .fullScreenCover(item: $play) { target in TVPlayerSessionHost(target: target) }
         .fullScreenCover(item: $details) { item in NavigationStack { TVDetailsView(item: item) } }
+        .environmentObject(receiver)
+        .onChange(of: canReceive, initial: true) { _, _ in updateReceiver() }
+        .onChange(of: settings.syncEnabled) { _, _ in updateReceiver() }
+        .onChange(of: settings.syncUrl) { _, _ in updateReceiver() }
+        .onChange(of: settings.syncToken) { _, _ in updateReceiver() }
+        .onChange(of: settings.activeProfileId) { _, _ in updateReceiver() }
+        .onChange(of: receiver.incoming) { _, item in presentTransfer(item) }
         .onOpenURL(perform: open)
         .onAppear {
             chooseOnlyProfile()
@@ -130,7 +156,10 @@ struct TVRootView: View {
     }
 }
 
-enum TVTab: String { case home, search, live, sports, settings }
+enum TVTab: String, CaseIterable, Identifiable {
+    case home, search, live, sports, settings
+    var id: Self { self }
+}
 
 enum TVDeepLink {
     case tab(TVTab)

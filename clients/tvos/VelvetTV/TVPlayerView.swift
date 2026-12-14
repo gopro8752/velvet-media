@@ -4,6 +4,8 @@ import SwiftUI
 /// A remote-first surface around Velvet's shared playback/recovery pipeline.
 struct TVPlayerView: View {
     let target: PlayTarget
+    var transfer: TVIncomingHandoff? = nil
+    @EnvironmentObject private var receiver: TVHandoffReceiverService
     var queuePlayback: CategoryQueuePlayback? = nil
     var queuePrefetch: CategoryQueuePrefetch? = nil
     var onAdvanceQueue: ((CategoryQueueAdvance) -> Void)? = nil
@@ -21,11 +23,32 @@ struct TVPlayerView: View {
         }
         .onAppear {
             guard model == nil else { return }
-            model = PlayerViewModel(target: target, tmdb: container.tmdb, streamRepo: container.streams,
+            let player = PlayerViewModel(target: target, tmdb: container.tmdb, streamRepo: container.streams,
                 settings: container.settings, playback: container.playback, companion: container.companion,
                 queuePlayback: queuePlayback, queuePrefetch: queuePrefetch)
+            if let transfer { player.receive(transfer) }
+            model = player
         }
-        .onDisappear { model?.teardown() }
+        .task(id: model.map(ObjectIdentifier.init)) {
+            guard let transfer, let model else { return }
+            while !Task.isCancelled, receiver.incoming?.id == transfer.id {
+                if receiver.startedID == transfer.id {
+                    model.confirmTransfer()
+                    return
+                }
+                if model.phase == .error {
+                    receiver.fail(id: transfer.id)
+                    return
+                }
+                receiver.report(id: transfer.id, positionMs: model.engine.positionMs,
+                                playing: model.transferPlaying, seekPending: model.transferSeekPending)
+                do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+            }
+        }
+        .onDisappear {
+            model?.teardown()
+            if let transfer { receiver.dismiss(id: transfer.id) }
+        }
     }
 }
 
@@ -78,7 +101,7 @@ private struct TVPlayerScreen: View {
             }
             if let panel {
                 TVPlaybackPanelView(vm: vm, panel: panel, change: { self.panel = $0 }, close: closePanel)
-                    .transition(.opacity.combined(with: .scale(scale: 0.98)))
+                    .transition(.opacity)
             }
         }
         .foregroundStyle(VelvetColors.textPrimary)
@@ -117,43 +140,93 @@ private struct TVPlayerScreen: View {
     private var transport: some View {
         VStack(alignment: .leading, spacing: 0) {
             Spacer()
-            VStack(alignment: .leading, spacing: 20) {
-                HStack(alignment: .bottom) {
-                    VStack(alignment: .leading, spacing: 7) {
-                        if let queue = vm.queuePlayback {
-                            Text("\(queue.title) · \(queue.index + 1) of \(queue.count)")
-                                .font(VelvetFont.body(20, .medium)).foregroundStyle(VelvetColors.textSecondary)
-                        }
-                        Text(vm.showTitle).font(VelvetFont.display(36, .semibold)).lineLimit(1)
-                        if let label = vm.episodeLabel { Text(label).font(VelvetFont.body(22)).foregroundStyle(VelvetColors.textSecondary) }
+            HStack(alignment: .bottom) {
+                VStack(alignment: .leading, spacing: 4) {
+                    if let queue = vm.queuePlayback {
+                        Text("\(queue.title) · \(queue.index + 1) of \(queue.count)")
+                            .font(VelvetFont.body(22, .medium)).foregroundStyle(VelvetColors.textSecondary)
+                            .lineLimit(1)
                     }
-                    Spacer()
-                    if vm.skipIntroVisible { action("Skip intro", "forward.end", key: "intro") { vm.skipIntro() } }
+                    if vm.episodeLabel != nil {
+                        Text(vm.showTitle).font(VelvetFont.body(26, .medium))
+                            .foregroundStyle(VelvetColors.textSecondary).lineLimit(1)
+                    }
+                    Text(vm.episodeLabel ?? vm.showTitle)
+                        .font(VelvetFont.display(36, .semibold)).lineLimit(1)
                 }
-                TVPlaybackTimeline(position: vm.positionMs, duration: vm.durationMs) { vm.seekBy($0); interaction = Date() }
-                HStack(spacing: 20) {
-                    action("Back 10 seconds", "gobackward.10", key: "rewind", iconOnly: true) { vm.seekBy(-10_000) }
-                    if vm.hasPrevious { action("Previous episode", "backward.end.fill", key: "previous", iconOnly: true) { vm.playPreviousEpisode() } }
-                    action(vm.playbackButtonShowsPause ? "Pause" : "Play", vm.playbackButtonShowsPause ? "pause.fill" : "play.fill", key: "play", iconOnly: true) { vm.togglePlayPause() }
-                    if vm.hasNext { action("Next episode", "forward.end.fill", key: "next", iconOnly: true) { vm.playNextEpisode() } }
-                    action("Forward 10 seconds", "goforward.10", key: "forward", iconOnly: true) { vm.seekBy(10_000) }
+                Spacer()
+                if vm.skipIntroVisible { action("Skip intro", "forward.end", key: "intro") { vm.skipIntro() } }
+            }.padding(.bottom, 28)
+
+            TVPlaybackTimeline(position: vm.positionMs, duration: vm.durationMs,
+                               togglePlayback: { vm.togglePlayPause(); interaction = Date() }) {
+                vm.seekBy($0); interaction = Date()
+            }
+            .padding(.bottom, 24)
+
+            ZStack {
+                HStack(spacing: 28) {
+                    transportControl("Replay with subtitles", "arrow.counterclockwise", key: "replay",
+                                     active: vm.replayActive) { vm.replayWithSubtitles() }
                     Spacer()
-                    action("Streams", "rectangle.stack", key: "streams") { panel = .streams }
-                    action("Options", "slider.horizontal.3", key: "options") { panel = .options }
+                    transportControl("Streams", "play.rectangle.on.rectangle.fill", key: "streams") { panel = .streams }
+                    transportControl("Options", "slider.horizontal.3", key: "options") { panel = .options }
+                }
+                HStack(spacing: 32) {
+                    transportControl("Back 10 seconds", "gobackward.10", key: "rewind") { vm.seekBy(-10_000) }
+                    if vm.isShow || vm.queuePlayback != nil {
+                        transportControl(vm.queuePlayback == nil ? "Previous episode" : "Previous item",
+                                         "backward.end.fill", key: "previous", enabled: vm.hasPrevious) {
+                            vm.playPreviousEpisode()
+                        }
+                    }
+                    transportControl(vm.playbackButtonShowsPause ? "Pause" : "Play",
+                                     vm.playbackButtonShowsPause ? "pause.fill" : "play.fill", key: "play") {
+                        vm.togglePlayPause()
+                    }
+                    if vm.isShow || vm.queuePlayback != nil {
+                        transportControl(vm.queuePlayback == nil ? "Next episode" : "Next item",
+                                         "forward.end.fill", key: "next", enabled: vm.hasNext) {
+                            vm.playNextEpisode()
+                        }
+                    }
+                    transportControl("Forward 10 seconds", "goforward.10", key: "forward") { vm.seekBy(10_000) }
                 }
             }
-            .padding(.horizontal, 72).padding(.top, 100).padding(.bottom, 56)
-            .background(LinearGradient(colors: [.clear, .black.opacity(0.75), .black.opacity(0.94)], startPoint: .top, endPoint: .bottom))
-        }.focusSection()
+        }
+        .padding(.horizontal, TVLayout.edge).padding(.bottom, 54)
+        .background(LinearGradient(stops: [
+            .init(color: .clear, location: 0.55),
+            .init(color: .black.opacity(0.88), location: 1)
+        ], startPoint: .top, endPoint: .bottom))
+        .ignoresSafeArea()
+        .focusSection()
     }
 
-    private func action(_ title: String, _ icon: String, key: String, iconOnly: Bool = false,
+    private func transportControl(_ title: String, _ icon: String, key: String,
+                                  active: Bool = false, enabled: Bool = true,
+                                  action: @escaping () -> Void) -> some View {
+        let size: CGFloat = key == "play" ? 112 : 88
+        let highlighted = focus == key
+        return Button { interaction = Date(); action() } label: {
+            Image(systemName: icon).font(.system(size: key == "play" ? 44 : 36, weight: .medium))
+                .frame(width: size, height: size)
+                .foregroundStyle(highlighted ? VelvetColors.background
+                                 : !enabled ? VelvetColors.textTertiary
+                                 : active ? VelvetColors.accent : VelvetColors.textPrimary)
+                .background(highlighted ? Color.white : .white.opacity(enabled ? 0.12 : 0.05), in: Circle())
+                .contentShape(Circle())
+        }
+        .buttonStyle(TVTransportButtonStyle())
+        .disabled(!enabled)
+        .focused($focus, equals: key)
+        .accessibilityLabel(title).accessibilityIdentifier("player.\(key)")
+    }
+
+    private func action(_ title: String, _ icon: String, key: String,
                         action: @escaping () -> Void) -> some View {
         Button { interaction = Date(); action() } label: {
-            HStack(spacing: 11) {
-                Image(systemName: icon).font(.system(size: 26, weight: .medium))
-                if !iconOnly { Text(title).font(VelvetFont.body(22, .semibold)) }
-            }.frame(minWidth: iconOnly ? 44 : 0, minHeight: 38)
+            Label(title, systemImage: icon).font(VelvetFont.body(24, .semibold))
         }
         .buttonStyle(TVPlaybackButtonStyle()).focused($focus, equals: key)
         .accessibilityLabel(title).accessibilityIdentifier("player.\(key)")
@@ -230,14 +303,29 @@ private struct TVPlaybackPanelView: View {
     var title: String {
         switch panel { case .streams: "Choose a stream"; case .options: "Playback options"; case .audio: "Audio"; case .subtitles: "Subtitles" }
     }
+    private var panelWidth: CGFloat {
+        switch panel { case .streams: 860; case .options: 760; case .audio, .subtitles: 680 }
+    }
+
     var body: some View {
-        ZStack {
-            Color.black.opacity(0.55).ignoresSafeArea()
+        ZStack(alignment: .trailing) {
+            Color.black.opacity(0.55)
             VStack(alignment: .leading, spacing: 24) {
-                HStack {
+                HStack(spacing: 20) {
+                    Button {
+                        if panel == .audio || panel == .subtitles { change(.options) } else { close() }
+                    } label: {
+                        Image(systemName: "arrow.left").font(.system(size: 30, weight: .medium))
+                            .frame(width: 72, height: 72)
+                            .foregroundStyle(doneFocused ? VelvetColors.background : VelvetColors.textPrimary)
+                            .background(doneFocused ? Color.white : .clear, in: Circle())
+                    }.buttonStyle(TVTransportButtonStyle()).focused($doneFocused).accessibilityLabel("Back")
                     Text(title).font(VelvetFont.display(36, .semibold))
                     Spacer()
-                    Button("Done", action: close).buttonStyle(TVPlaybackButtonStyle()).focused($doneFocused)
+                }
+                if panel == .streams, !vm.streams.isEmpty {
+                    Text(vm.streams.count == 1 ? "1 stream available" : "\(vm.streams.count) streams available")
+                        .font(VelvetFont.body(24)).foregroundStyle(VelvetColors.textSecondary)
                 }
                 if let error = vm.groupActionError { Text(error).font(VelvetFont.body(20)).foregroundStyle(VelvetColors.gold) }
                 ScrollView {
@@ -275,12 +363,12 @@ private struct TVPlaybackPanelView: View {
                             }
                         }
                     }.padding(16)
-                }.frame(maxHeight: 580)
-            }.padding(44).frame(width: 1060)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 34))
-                .overlay(RoundedRectangle(cornerRadius: 34).stroke(.white.opacity(0.18), lineWidth: 1))
-                .shadow(color: .black.opacity(0.4), radius: 40, y: 20)
-        }.focusSection()
+                }.scrollIndicators(.hidden)
+            }
+            .padding(.horizontal, 48).padding(.vertical, 54)
+            .frame(width: panelWidth).frame(maxHeight: .infinity, alignment: .top)
+            .background(VelvetColors.surface)
+        }.ignoresSafeArea().focusSection()
         .task(id: panel) {
             // Changing the options page removes its previously focused row.
             // Restore real focus so Menu stays inside this presentation.
@@ -299,7 +387,28 @@ private struct TVPlaybackPanelView: View {
                 }
                 Spacer()
             }.frame(maxWidth: .infinity, minHeight: 66, alignment: .leading)
-        }.buttonStyle(TVPlaybackButtonStyle())
+        }.buttonStyle(TVPlaybackOptionStyle())
+    }
+}
+
+private struct TVPlaybackOptionStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        OptionRow(configuration: configuration)
+    }
+
+    private struct OptionRow: View {
+        let configuration: ButtonStyleConfiguration
+        @Environment(\.isFocused) private var focused
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        var body: some View {
+            let shape = RoundedRectangle(cornerRadius: 20)
+            configuration.label
+                .padding(.horizontal, 28).padding(.vertical, 24)
+                .background(focused ? VelvetColors.surfaceHighlight : VelvetColors.surfaceElevated, in: shape)
+                .overlay(shape.stroke(focused ? Color.white : .clear, lineWidth: 4))
+                .scaleEffect(focused ? 1.02 : 1)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: focused)
+        }
     }
 }
 
@@ -324,40 +433,62 @@ struct TVPlaybackButtonStyle: ButtonStyle {
     }
 }
 
+private struct TVTransportButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.95 : 1)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.1), value: configuration.isPressed)
+    }
+}
+
 struct TVPlaybackTimeline: View {
     let position: Int64
     let duration: Int64
+    let togglePlayback: () -> Void
     let seek: (Int64) -> Void
     @FocusState private var focused: Bool
+
+    private var endTime: String {
+        let remaining = Double(max(0, duration - position)) / 1_000
+        return Date().addingTimeInterval(remaining).formatted(date: .omitted, time: .shortened)
+    }
+
     var body: some View {
-        Button { } label: {
-            VStack(spacing: 10) {
-                GeometryReader { bounds in
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(.white.opacity(0.22))
-                        Capsule().fill(focused ? Color.white : VelvetColors.accent)
-                            .frame(width: bounds.size.width * TVPlaybackFormatting.progress(position: position, duration: duration))
-                    }
-                }.frame(height: focused ? 9 : 6)
+        Button(action: togglePlayback) {
+            VStack(spacing: 12) {
                 HStack {
                     Text(TVPlaybackFormatting.time(position))
                     Spacer()
-                    if focused { Text("← 10 seconds →").font(VelvetFont.body(17)) }
-                    Spacer()
-                    Text("−" + TVPlaybackFormatting.time(max(0, duration - position)))
-                }.font(VelvetFont.body(20, .medium)).monospacedDigit().foregroundStyle(.white.opacity(0.8))
-            }.padding(.vertical, 12).contentShape(Rectangle())
-        }.buttonStyle(.plain).focused($focused)
-            .accessibilityLabel("Playback position")
-            .accessibilityValue(TVPlaybackFormatting.time(position))
-            .accessibilityAdjustableAction { direction in
-                if direction == .increment { seek(10_000) }
-                if direction == .decrement { seek(-10_000) }
-            }
-            .onMoveCommand { direction in
-                if direction == .left { seek(-10_000) }
-                if direction == .right { seek(10_000) }
-            }
+                    Text(TVPlaybackFormatting.time(duration) + (duration > 0 ? " · Ends \(endTime)" : ""))
+                }.font(VelvetFont.body(24, .medium)).monospacedDigit().foregroundStyle(VelvetColors.textSecondary)
+
+                GeometryReader { bounds in
+                    let played = bounds.size.width * TVPlaybackFormatting.progress(position: position, duration: duration)
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(.white.opacity(0.22))
+                        Capsule().fill(focused ? Color.white : .white.opacity(0.70)).frame(width: played)
+                        if focused {
+                            ZStack {
+                                Circle().fill(.white.opacity(0.35)).frame(width: 40, height: 40)
+                                Circle().fill(.white).frame(width: 24, height: 24)
+                            }.offset(x: played - 20)
+                        }
+                    }.frame(height: focused ? 12 : 8).frame(height: 40)
+                }.frame(height: 40)
+            }.contentShape(Rectangle())
+        }
+        .buttonStyle(TVTransportButtonStyle()).focused($focused)
+        .accessibilityLabel("Playback position")
+        .accessibilityValue(TVPlaybackFormatting.time(position))
+        .accessibilityAdjustableAction { direction in
+            if direction == .increment { seek(10_000) }
+            if direction == .decrement { seek(-10_000) }
+        }
+        .onMoveCommand { direction in
+            if direction == .left { seek(-10_000) }
+            if direction == .right { seek(10_000) }
+        }
     }
 }
 

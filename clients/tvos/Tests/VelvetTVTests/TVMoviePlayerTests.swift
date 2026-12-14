@@ -80,6 +80,57 @@ final class TVMoviePlayerTests: XCTestCase {
         XCTAssertFalse(vm.hasBlockedReleases)
     }
 
+    func testTransferResumesExactSourceAndSuppressesProgressUntilConfirmed() async throws {
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:18885/health")!)
+        request.timeoutInterval = 2
+        guard let (_, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200 else {
+            throw XCTSkip("Run clients/ios/scripts/playback-recovery-fixture.py for native playback checks.")
+        }
+        let suite = "tv.velvet.tests.movie-native." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = SettingsStore(defaults: defaults)
+        settings.syncEnabled = false
+        let container = try ModelContainer(for: WatchProgress.self, WatchedEpisode.self, MyListItem.self, Profile.self,
+                                           configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+        let store = PlaybackStore(container: container)
+        store.activeProfileId = { "fixture" }
+        let blocks = MovieReleaseBlockStore(defaults: defaults)
+        let streams = TVMovieStreams(token: UUID().uuidString)
+        let vm = PlayerViewModel(target: .init(mediaId: 999996, type: .movie), tmdb: TVMovieMetadata(),
+            streamRepo: streams, settings: settings, playback: store, companion: CompanionApi(settings: settings),
+            movieReleaseBlocks: blocks)
+        // The phone chose the second source. Its early offset must win over
+        // both normal ranking and the app's resume thresholds.
+        let exact = streams.candidates[1]
+        vm.receive(.init(id: UUID().uuidString, target: .init(mediaId: 999996, type: .movie),
+                         title: nil, profileId: "fixture", positionMs: 18_000, stream: exact))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let controller = UIViewController()
+        window.rootViewController = controller
+        window.makeKeyAndVisible()
+        vm.engine.videoView.frame = CGRect(x: 0, y: 0, width: 320, height: 180)
+        controller.view.addSubview(vm.engine.videoView)
+        defer { vm.teardown(); vm.engine.videoView.removeFromSuperview(); window.isHidden = true }
+        try AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+        try AVAudioSession.sharedInstance().setActive(true)
+        await wait { vm.transferPlaying && !vm.transferSeekPending && vm.engine.positionMs >= 16_000 }
+        XCTAssertEqual(vm.currentStreamUrl, exact.url)
+        XCTAssertEqual(vm.streams.map(\.url), [exact.url])
+        vm.saveProgressNow()
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertNil(store.progress(mediaId: 999996, typeKey: MediaType.movie.rawValue))
+        vm.confirmTransfer()
+        await wait { vm.streams.count == 2 }
+        XCTAssertEqual(vm.currentStreamUrl, exact.url)
+        vm.seek(toMs: 45_000)
+        await wait { vm.engine.positionMs >= 42_000 && !vm.transferSeekPending }
+        vm.saveProgressNow()
+        await wait { store.progress(mediaId: 999996, typeKey: MediaType.movie.rawValue) != nil }
+    }
+
     private func wait(_ predicate: () -> Bool) async {
         let deadline = Date().addingTimeInterval(15)
         while !predicate(), Date() < deadline { try? await Task.sleep(nanoseconds: 50_000_000) }

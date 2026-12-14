@@ -2,7 +2,7 @@ import SwiftUI
 
 struct TVSearchView: View {
     @EnvironmentObject private var container: AppContainer
-    @StateObject private var vm = SearchViewModel()
+    @ObservedObject var vm: SearchViewModel
     private let columns = Array(repeating: GridItem(.flexible(), spacing: 34, alignment: .top), count: 6)
 
     var body: some View {
@@ -10,8 +10,9 @@ struct TVSearchView: View {
             TVBackdrop().ignoresSafeArea()
             ScrollView {
                 VStack(alignment: .leading, spacing: 35) {
-                    TVSectionHeader(title: "Find your next favorite", subtitle: "Search movies and series. Use Siri dictation or your iPhone keyboard.")
-                    TextField("Search Velvet", text: $vm.query)
+                    Text("Search").font(VelvetFont.display(46, .semibold))
+                    TextField("Search movies and series", text: $vm.query)
+                        .accessibilityIdentifier("search.query")
                         .font(VelvetFont.body(28)).textFieldStyle(.plain)
                         .padding(24).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22))
                         .submitLabel(.search).onSubmit { vm.commitSearch() }

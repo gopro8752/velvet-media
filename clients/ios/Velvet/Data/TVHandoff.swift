@@ -109,6 +109,7 @@ struct TVHandoffClient {
     let baseURL: String
     let token: String
     var session: URLSession = .shared
+    var timeout: TimeInterval = 10
 
     func discover() async throws -> TVHandoffReceivers {
         let value: TVHandoffReceivers = try await send(path: "/handoff/receivers")
@@ -180,10 +181,11 @@ struct TVHandoffClient {
 
     private struct Failure: Decodable { let code: String? }
 
-    private func send<T: Decodable>(path: String, body: Data? = nil) async throws -> T {
+    func send<T: Decodable>(path: String, body: Data? = nil) async throws -> T {
         guard let url = URL(string: baseURL + path) else { throw TVHandoffError.unavailable }
         var request = URLRequest(url: url)
-        request.timeoutInterval = 10
+        request.timeoutInterval = timeout
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         request.httpMethod = body == nil ? "GET" : "POST"
         request.httpBody = body
         if body != nil { request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
