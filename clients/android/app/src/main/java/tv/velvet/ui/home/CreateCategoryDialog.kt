@@ -174,7 +174,7 @@ fun CreateCategoryDialog(busy: Boolean, error: String?, onCreate: (String) -> Un
         Column(Modifier.width(620.dp).background(VelvetColors.SurfaceElevated, RoundedCornerShape(18.dp))
             .padding(28.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
             Text("Create a category", style = MaterialTheme.typography.headlineSmall, color = VelvetColors.TextPrimary)
-            Text("Try “Cartoon Network shows”, “Disney Halloween episodes”, or “Star Wars movies in story order”. Year or era is optional.",
+            Text("Try “Cartoon Network shows”, “Disney holiday episodes”, or “Star Wars movies in story order”. Year or era is optional.",
                 style = MaterialTheme.typography.bodyMedium, color = VelvetColors.TextSecondary)
             // No editor exists in voice mode, so d-pad focus cannot open the IME.
             if (typing) {

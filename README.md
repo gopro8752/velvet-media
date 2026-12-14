@@ -47,7 +47,7 @@ Velour and Velvet are designed to be used together. Build and install both with 
 | --- | --- | --- | --- |
 | **Velvet for Android TV** | Kotlin, Compose for TV, Media3, GeckoView | Remote-first browsing and playback, a timeline TV guide, glass dock, profiles, category queues, stream/track controls, and playback handoff. Developed around NVIDIA Shield. | [Android guide](clients/android/README.md) |
 | **Velvet for iPhone and iPad** | SwiftUI, VLCKit, AVPlayer/FairPlay | Touch browsing and playback, an adaptive TV guide, iPad landscape support, shared watch state, categories, and Send to TV. | [iOS guide](clients/ios/README.md) |
-| **Velvet for Apple TV — PREVIEW** | SwiftUI, tvOS, VLCKit, AVPlayer/FairPlay | Siri Remote navigation, cinematic browsing, profiles, personal category queues, full player controls, a TV guide, and native sports through the configured backend bridge. Simulator-tested; physical Apple TV validation is pending. | [Apple TV build, install, and limitations](clients/tvos/README.md) |
+| **Velvet for Apple TV — PREVIEW** | SwiftUI, tvOS, AetherEngine, VLCKit, AVPlayer/FairPlay | A floating dock, profile picker, Send to TV receiver, compatible Dolby Vision playback, on-device TrueHD decoding, TV guide, and live sports through the backend bridge. Physical Apple TV validation is pending. | [Apple TV build, install, and limitations](clients/tvos/README.md) |
 | **Velvet for Roku — ALPHA** | BrightScript, SceneGraph | Native browsing, profiles, categories, player controls, a timeline TV guide, sports views, and reporting. Requires per-device developer-mode sideloading; hardware and feature differences remain. | [Roku guide and limitations](clients/roku/README.md) |
 | **Velour — Velvet's companion launcher** | Kotlin, Compose | Android TV home screen with an app grid, wallpapers, Velvet resume shortcuts, game cards that open Live Sports, weather, and an ambient clock. | [Launcher guide](launcher/README.md) |
 | **Velvet backend + admin** | Rust, Tokio, Axum, SQLite | Resolution and streaming, synchronization, compatibility processing, optional integrations, and private reporting. | [Server guide](backend/README.md) |
@@ -60,7 +60,7 @@ The apps share the same backend model, but playback support and visual effects d
 
 - Discover movies and shows, search, read details, browse cast and related titles, and maintain My List.
 - Keep profiles and Continue Watching synchronized across configured devices.
-- Send an eligible playing stream from mobile to an awake Shield with Velvet open, carrying the source and playback position across.
+- Use **Send to TV** to move an eligible stream from your phone to an awake Shield or Apple TV with Velvet open. Playback continues on the same release at your current position.
 - Use the TV remote to move between content and the animated dock. Details pages retain normal Back navigation.
 
 ### Make a category, then press play
@@ -107,7 +107,7 @@ Future listings let you inspect upcoming programs. Choosing live playback from t
 
 Live TV and Live Sports are separate optional sections. The [native Spectrum service](tve/spectrum/README.md) supplies the signed-in account's current lineup, original encrypted streams, and **Spectrum's own 24-hour program guide**, matched to exact station IDs. Listings can include descriptions, episode titles, artwork, genres, ratings, and Live/New metadata when the provider supplies them. Browsing the guide does not open a video stream or consume a playback connection.
 
-Native Spectrum playback uses Widevine on Shield/Android TV and compatible Roku devices, and FairPlay on iPhone/iPad. It does not require Channels DVR or a video browser, and it never silently falls back to browser capture. It requires updated clients and a privately provisioned Spectrum session; the public source does not yet include a Spectrum account sign-in UI. Your TV subscription, channel entitlements, location restrictions, blackouts, simultaneous-stream limits, and device protection requirements still apply. A listing is not a guarantee that a channel can be watched from every location.
+Native Spectrum playback uses Widevine on Shield/Android TV and compatible Roku devices, and FairPlay on iPhone, iPad, and Apple TV. The Apple TV simulator can browse the guide. Protected playback requires a physical device. It does not require Channels DVR or a video browser, and it never silently falls back to browser capture. It requires updated clients and a privately provisioned Spectrum session; the public source does not yet include a Spectrum account sign-in UI. Your TV subscription, channel entitlements, location restrictions, blackouts, simultaneous-stream limits, and device protection requirements still apply. A listing is not a guarantee that a channel can be watched from every location.
 
 Video flows from Spectrum's CDN through the native Spectrum service and Velvet backend to the client, which handles DRM and playback. The optional [WireGuard control egress service](tve/spectrum-egress/README.md) routes account, location, tuning, and license requests through a dedicated connection to the account's home network while video uses the server's ordinary internet connection. Its configuration stays private and it publishes no proxy port.
 

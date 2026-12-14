@@ -9,6 +9,7 @@ That license does not replace or restrict the licenses of third-party components
 | Android TV | [Dependencies and fonts](clients/android/THIRD_PARTY_NOTICES.md), [asset inventory](clients/android/ASSETS.md) |
 | Velour launcher | [Dependencies and fonts](launcher/THIRD_PARTY_NOTICES.md), [asset inventory](launcher/ASSETS.md) |
 | iOS | [Build and dependency notes](clients/ios/README.md#assets-and-dependencies), [VLCKit license](clients/ios/Velvet/Resources/VLCKit-LICENSE.txt), font notices in `clients/ios/Velvet/Resources/Fonts/` |
+| tvOS | [Bundled player and codec notices](clients/tvos/VelvetTV/Media-Licenses.txt), [playback requirements](clients/tvos/README.md#backend-and-playback-requirements), and shared iOS resources |
 | Roku | [Asset and tooling notes](clients/roku/README.md#assets-and-licenses), font notices in `clients/roku/fonts/` |
 
 The source release excludes prebuilt application packages. Building or distributing
