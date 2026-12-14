@@ -1,5 +1,7 @@
 <p align="center"><img src="docs/assets/velvet-hero.svg" alt="Velvet — Your library. Your screens. Your server." width="100%"></p>
 
+> **Velvet Orbit** is an experimental redesign for Android TV and iOS. Both apps install alongside stable Velvet. Velour still opens stable Velvet. For the latest Apple TV app, use [the Apple TV project on main](https://github.com/gopro8752/velvet-media/tree/main/clients/tvos).
+
 > **Playback recovery is now in mainline Velvet.** The backend can validate articles, recover from another provider, and repair original bytes with PAR2. Updated clients report playback position to drive bounded look-ahead. See [setup, reporting, and limits](RECOVERY.md).
 
 <p align="center">
