@@ -46,6 +46,60 @@ final class ExactRecoveryTests: XCTestCase {
                        "Release continuity cannot lower the best verified resolution.")
     }
 
+    @MainActor
+    func testStartupWaitsOnlyForBetterWorkingSources() async throws {
+        let name = "velvet-quality-" + UUID().uuidString
+        let defaults = UserDefaults(suiteName: name)!
+        let settings = SettingsStore(defaults: defaults)
+        settings.syncUrl = "https://example.test"
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StartupReadinessProtocol.self]
+        let session = URLSession(configuration: config)
+        defer {
+            session.invalidateAndCancel()
+            defaults.removePersistentDomain(forName: name)
+            StartupReadinessProtocol.replies = []
+        }
+        let client = StreamClient(settings: settings, startupSession: session)
+        func stream(_ id: String, _ label: String, _ title: String) -> StreamOption {
+            StreamOption(url: URL(string: "https://example.test/stream/" + id)!, title: title, quality: label,
+                         sizeBytes: nil, sourceName: "Fixture", bingeGroup: id, headers: [:])
+        }
+        let low = stream("0123456789abcdef", "1080p", "Movie.1080p")
+        let disc = stream("1123456789abcdef", "2160p", "Movie.2160p.REMUX.DV.TrueHD.Atmos")
+        let web = stream("2123456789abcdef", "2160p", "Movie.2160p.WEB-DL")
+        let fallback = #"{"streams":{"0123456789abcdef":{"status":"ready"}}}"#
+        let allReady = #"{"streams":{"1123456789abcdef":{"status":"ready"},"2123456789abcdef":{"status":"ready"}}}"#
+        let ruledOut = #"{"streams":{"0123456789abcdef":{"status":"ready"},"1123456789abcdef":{"status":"unavailable"}}}"#
+        StartupReadinessProtocol.replies = [fallback, allReady]
+        let started = ProcessInfo.processInfo.systemUptime
+        let late = await client.refreshStartupReadiness([low, web, disc], waitForReady: true)
+        let elapsed = ProcessInfo.processInfo.systemUptime - started
+        print("Quality selection late 4K after 1080p: \(elapsed)s")
+        XCTAssertLessThan(elapsed, 1)
+        XCTAssertEqual(late[0].startupReadiness?.status, "ready")
+        XCTAssertEqual(client.autoPick(late, preferredQuality: "2160p", previousBingeGroup: web.bingeGroup)?.url, disc.url)
+        let ids = try JSONDecoder().decode([String:[String]].self, from: XCTUnwrap(StartupReadinessProtocol.lastBody))
+        XCTAssertEqual(ids["streamIds"], [disc.bingeGroup!, web.bingeGroup!])
+        StartupReadinessProtocol.replies = [ruledOut, allReady]
+        let failed = await client.refreshStartupReadiness([low, disc], waitForReady: true)
+        XCTAssertEqual(StartupReadinessProtocol.replies.count, 1)
+        XCTAssertEqual(client.autoPick(failed, preferredQuality: "2160p", previousBingeGroup: nil)?.url, low.url)
+        StartupReadinessProtocol.replies = [allReady, fallback]
+        let instant = await client.refreshStartupReadiness([web, disc], waitForReady: true)
+        XCTAssertEqual(StartupReadinessProtocol.replies.count, 1)
+        XCTAssertEqual(client.autoPick(instant, preferredQuality: "2160p", previousBingeGroup: web.bingeGroup)?.url, disc.url)
+        // Even a partial response on every subsequent request preserves the fallback.
+        StartupReadinessProtocol.replies = [fallback]
+        let start = ProcessInfo.processInfo.systemUptime
+        let hung = await client.refreshStartupReadiness([low, disc], waitForReady: true)
+        let wait = ProcessInfo.processInfo.systemUptime - start
+        print("Quality selection unresolved 4K fallback: \(wait)s")
+        XCTAssertGreaterThanOrEqual(wait, 1.9)
+        XCTAssertLessThan(wait, 2.6)
+        XCTAssertEqual(client.autoPick(hung, preferredQuality: "2160p", previousBingeGroup: nil)?.url, low.url)
+    }
+
     func testStartupCanTraverseAllCandidatesWithoutSpendingMidplayBudget() {
         for remaining in (1...80).reversed() {
             XCTAssertTrue(StreamStartupSelection.canAdvance(established: false, attempts: 4, remaining: remaining))
@@ -226,6 +280,7 @@ final class ExactRecoveryTests: XCTestCase {
 
 private final class StartupReadinessProtocol: URLProtocol {
     static var statusCode = 200
+    static var replies = [String]()
     static var lastRequest: URLRequest?
     static var lastBody: Data?
     override class func canInit(with request: URLRequest) -> Bool { true }
@@ -247,7 +302,8 @@ private final class StartupReadinessProtocol: URLProtocol {
         }
         let response = HTTPURLResponse(url: request.url!, statusCode: Self.statusCode, httpVersion: nil, headerFields: nil)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data(#"{"streams":{"0123456789abcdef":{"status":"ready"}}}"#.utf8))
+        let body = Self.replies.isEmpty ? #"{"streams":{"0123456789abcdef":{"status":"ready"}}}"# : Self.replies.removeFirst()
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
         client?.urlProtocolDidFinishLoading(self)
     }
     override func stopLoading() {}

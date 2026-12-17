@@ -41,8 +41,8 @@ android {
         applicationId = "tv.velvet"
         minSdk = 26
         targetSdk = 35
-        versionCode = 42
-        versionName = "1.14.2"
+        versionCode = 43
+        versionName = "1.14.3"
         // Recovery is production functionality; the flavor only isolates install identity.
         buildConfigField("boolean", "EXACT_RECOVERY", "true")
     }

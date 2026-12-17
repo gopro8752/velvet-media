@@ -12,9 +12,8 @@ settings:
     CODE_SIGN_IDENTITY: ""
     SWIFT_VERSION: "5.10"
 packages:
-  AetherEngine:
-    url: https://github.com/superuser404notfound/AetherEngine
-    exactVersion: 7.82.0
+  VelvetPlayback:
+    path: VelvetPlayback
   VLCKitSPM:
     url: https://github.com/tylerjonesio/vlckit-spm
     exactVersion: 3.6.0
@@ -51,8 +50,8 @@ targets:
       - path: ../ios/Velvet/Resources/VLCKit-LICENSE.txt
         buildPhase: resources
     dependencies:
-      - package: AetherEngine
-        product: AetherEngine
+      - package: VelvetPlayback
+        product: VelvetPlayback
       - package: VLCKitSPM
         product: VLCKitSPM
     info:

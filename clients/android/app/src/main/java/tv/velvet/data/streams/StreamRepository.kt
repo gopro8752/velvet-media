@@ -19,9 +19,8 @@ import tv.velvet.data.model.StreamOption
  *  - sortStreams(): 2D first, preferred quality (from settings), quality rank, then the
  *    real-quality tiers — remux > HDR rank (DoVi > HDR10+ > HDR10/HDR) > audio rank
  *    (TrueHD Atmos > DTS-X > …) — with size only as the final tiebreaker.
- *  - autoPick(previousBingeGroup, manualGroup): a persisted MANUAL release-group pick for
- *    this show wins first, then the session bingeGroup (binge continuity), else first of
- *    sortStreams(). A group with no match this episode falls through silently.
+ *  - autoPick(previousBingeGroup, manualGroup): readiness determines eligibility.
+ *    Manual and previous groups may break a tie only when the entire quality keys match.
  */
 interface StreamRepository {
     suspend fun streamsFor(

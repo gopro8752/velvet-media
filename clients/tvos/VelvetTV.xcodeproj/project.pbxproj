@@ -57,7 +57,7 @@
 		A209B0924EA4DF30E2F4546A /* StreamLookahead.swift in Sources */ = {isa = PBXBuildFile; fileRef = 495FB2DAF6A3FFD9C54301B2 /* StreamLookahead.swift */; };
 		A4AD5C315C8A1B640DB63A01 /* FairPlayLiveEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1C25AFBE3061A54263FD5178 /* FairPlayLiveEngine.swift */; };
 		A54266D6BDC033D0553B411D /* CompanionApi.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9F4761F5A22FAA9908D3882F /* CompanionApi.swift */; };
-		A7028A06B53E5237C63E728D /* AetherEngine in Frameworks */ = {isa = PBXBuildFile; productRef = 3FEF47976D517232C1550C5D /* AetherEngine */; };
+		A7028A06B53E5237C63E728D /* VelvetPlayback in Frameworks */ = {isa = PBXBuildFile; productRef = 74F2127A6A92753796246587 /* VelvetPlayback */; };
 		A77DB77CFCAD90C142F53C1E /* TmdbDtos.swift in Sources */ = {isa = PBXBuildFile; fileRef = 87CD1F144AF1E107B7AB57F5 /* TmdbDtos.swift */; };
 		AA85AC4C16E7FBBE312EECB3 /* PlayerViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 92DCED180113A1B4F0DB6CBA /* PlayerViewModel.swift */; };
 		B11E88E3A71B632F07A9FBD9 /* TVSportsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3029FA31AF546BA62B40A1D4 /* TVSportsView.swift */; };
@@ -147,6 +147,7 @@
 		4B14E6B6FE5D8EE09A219374 /* NativeSportsClientTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeSportsClientTests.swift; sourceTree = "<group>"; };
 		4FD28AB41BD4C8D82AC0D4B7 /* LiveGuidePolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveGuidePolicy.swift; sourceTree = "<group>"; };
 		504DE186D1548309017424DF /* TmdbBackendTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TmdbBackendTests.swift; sourceTree = "<group>"; };
+		572B6BCECCBFCD4CE3088D81 /* VelvetPlayback */ = {isa = PBXFileReference; lastKnownFileType = folder; name = VelvetPlayback; path = VelvetPlayback; sourceTree = SOURCE_ROOT; };
 		5C09819EB837D54B8DE4C4EE /* SyncEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncEngine.swift; sourceTree = "<group>"; };
 		5F826C0179B8F9CAF461D344 /* TmdbClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TmdbClient.swift; sourceTree = "<group>"; };
 		60EC8C9DF889057792C8C0D0 /* TVDetailsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TVDetailsView.swift; sourceTree = "<group>"; };
@@ -220,7 +221,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				A7028A06B53E5237C63E728D /* AetherEngine in Frameworks */,
+				A7028A06B53E5237C63E728D /* VelvetPlayback in Frameworks */,
 				DEB6FD900AA500B9F59AA5DB /* VLCKitSPM in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -343,6 +344,7 @@
 			isa = PBXGroup;
 			children = (
 				D7774DCDEF519634D4B1555E /* clients */,
+				9889EDC0FE2A5BDF21B7DA1C /* Packages */,
 				E9CC2774FF48B77CB54A430B /* Tests */,
 				E866EF96CAD66BF430D54D60 /* VelvetTV */,
 				0FD20B89BEB2286274ED726C /* Products */,
@@ -367,6 +369,14 @@
 				5C09819EB837D54B8DE4C4EE /* SyncEngine.swift */,
 			);
 			path = Sync;
+			sourceTree = "<group>";
+		};
+		9889EDC0FE2A5BDF21B7DA1C /* Packages */ = {
+			isa = PBXGroup;
+			children = (
+				572B6BCECCBFCD4CE3088D81 /* VelvetPlayback */,
+			);
+			name = Packages;
 			sourceTree = "<group>";
 		};
 		B24A2290743EDD6C52525AEA /* UI */ = {
@@ -523,7 +533,7 @@
 			);
 			name = VelvetTV;
 			packageProductDependencies = (
-				3FEF47976D517232C1550C5D /* AetherEngine */,
+				74F2127A6A92753796246587 /* VelvetPlayback */,
 				CF57B2C47CFF7752B6F8DE2D /* VLCKitSPM */,
 			);
 			productName = VelvetTV;
@@ -593,8 +603,8 @@
 			mainGroup = 639BF1F3C022AF7932256832;
 			minimizedProjectReferenceProxies = 1;
 			packageReferences = (
-				4840FEB273AF773D39D41D30 /* XCRemoteSwiftPackageReference "AetherEngine" */,
 				4569042D4765CE5730BD1754 /* XCRemoteSwiftPackageReference "vlckit-spm" */,
+				C9456665F6AE488A21631570 /* XCLocalSwiftPackageReference "VelvetPlayback" */,
 			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 0FD20B89BEB2286274ED726C /* Products */;
@@ -1053,6 +1063,13 @@
 		};
 /* End XCConfigurationList section */
 
+/* Begin XCLocalSwiftPackageReference section */
+		C9456665F6AE488A21631570 /* XCLocalSwiftPackageReference "VelvetPlayback" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = VelvetPlayback;
+		};
+/* End XCLocalSwiftPackageReference section */
+
 /* Begin XCRemoteSwiftPackageReference section */
 		4569042D4765CE5730BD1754 /* XCRemoteSwiftPackageReference "vlckit-spm" */ = {
 			isa = XCRemoteSwiftPackageReference;
@@ -1062,21 +1079,12 @@
 				version = 3.6.0;
 			};
 		};
-		4840FEB273AF773D39D41D30 /* XCRemoteSwiftPackageReference "AetherEngine" */ = {
-			isa = XCRemoteSwiftPackageReference;
-			repositoryURL = "https://github.com/superuser404notfound/AetherEngine";
-			requirement = {
-				kind = exactVersion;
-				version = 7.82.0;
-			};
-		};
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
-		3FEF47976D517232C1550C5D /* AetherEngine */ = {
+		74F2127A6A92753796246587 /* VelvetPlayback */ = {
 			isa = XCSwiftPackageProductDependency;
-			package = 4840FEB273AF773D39D41D30 /* XCRemoteSwiftPackageReference "AetherEngine" */;
-			productName = AetherEngine;
+			productName = VelvetPlayback;
 		};
 		CF57B2C47CFF7752B6F8DE2D /* VLCKitSPM */ = {
 			isa = XCSwiftPackageProductDependency;

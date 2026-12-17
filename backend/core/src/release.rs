@@ -261,6 +261,13 @@ static HDR: [(&str, Tok); 5] = [
                 &[Part::Lit("dovi")],
                 &[Part::Lit("dvhe")],
                 &[Part::Lit("dvh1")],
+                &[Part::Lit("dvav")],
+                &[Part::Lit("dva1")],
+                &[Part::Lit("dav1")],
+                &[
+                    Part::OneOf(&["dv", "dvp"]),
+                    Part::OneOf(&["5", "7", "8", "10"]),
+                ],
                 &[Part::Lit("dv")],
             ],
         ),
@@ -541,8 +548,7 @@ fn resolution(label: Option<&str>) -> u8 {
 
 /// Dynamic-range rank (higher = better): Dolby Vision=3, HDR10+=2,
 /// HDR10/HDR=1, SDR/none=0. DV wins the label when both DV and HDR10 are in
-/// the title (best-first match), which is the right rank too — DV carries an
-/// HDR10 base layer.
+/// the title (best-first match). A DV tag alone does not imply an HDR10 base.
 pub fn hdr_rank(title: &str) -> u8 {
     let lowered = title.to_lowercase();
     dynamic_range(lowered.as_bytes())
@@ -826,6 +832,18 @@ mod tests {
 
     #[test]
     fn hdr_precedence() {
+        for title in [
+            "Film.DVP7",
+            "Film.DV8.1",
+            "Film.dav1.10",
+            "Film.dva1",
+            "Film.dvav",
+        ] {
+            assert_eq!(hdr_rank(title), 3, "{title}");
+        }
+        for title in ["Film.AV1", "Film.DVD", "Film.DVDRip", "Film.DV50"] {
+            assert_eq!(hdr_rank(title), 0, "{title}");
+        }
         // Dolby Vision leads even when HDR10 is also present.
         assert!(has("Movie.2160p.DV.HDR10.HEVC", "Dolby Vision"));
         assert!(has("Movie.2160p.DoVi.HEVC", "Dolby Vision"));

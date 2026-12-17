@@ -158,12 +158,8 @@ data class PlayerUiState(
 
 private data class PendingSeek(val positionMs: Long, val guardNearEnd: Boolean)
 
-/**
- * One resolved stream set. Keep [raw] so unblocking can restore previously hidden
- * groups; [all] is the visible ranked list and [candidates] is the automatic order.
- */
+/** [all] is the visible quality-ranked list and [candidates] is the automatic order. */
 private data class PreparedStreams(
-    val raw: List<StreamOption>,
     val all: List<StreamOption>,
     val candidates: List<StreamOption>,
     /** Stream url -> episode-title verdict; empty for movies / no episode data. */
@@ -281,8 +277,8 @@ class PlayerViewModel(
     private var recoveryRevision = 0L
 
     /**
-     * Ordered fallback list for THIS media: ranked streams with release-group continuity
-     * first. Playback availability is bounded by the stall watchdog. Index 0 plays;
+     * Ranked streams for the current item, with release-group continuity breaking ties.
+     * Playback availability is bounded by the stall watchdog. Index 0 plays and
      * a PlaybackException walks down the list without leaving the screen.
      */
     private var candidates: List<StreamOption> = emptyList()
@@ -297,11 +293,9 @@ class PlayerViewModel(
 
     /**
      * Sticky release group for THIS show (imdbId-keyed, DataStore-persisted): set when
-     * the user hand-picks a stream from the picker, loaded back in load(). Outranks
-     * [lastBingeGroup] session continuity in [prepareStreams] — a manual pick after an
-     * autopick had issues means "this group works, stay on it for the whole show". When
-     * an episode has no stream in the group, it silently falls through to best quality.
-     * Autopick and failover NEVER write it.
+     * the user hand-picks a stream from the picker, loaded back in load(). When several
+     * sources share the best quality and readiness, [prepareStreams] prefers this group
+     * over [lastBingeGroup]. Autopick and failover never write it.
      */
     @Volatile private var manualGroup: String? = null
     private var pendingSeek: PendingSeek? = null
@@ -314,8 +308,8 @@ class PlayerViewModel(
     @Volatile private var nextEpisode: Episode? = null
     @Volatile private var nextResolved = false
     private var pendingNextEpisode: Episode? = null
-    /** (season, episode) -> streams already resolved AND health-probed for the swap. */
-    private var prefetchedStreams: Triple<Int, Int, PreparedStreams>? = null
+    /** Resolve ahead, then rank against fresh readiness when playback actually swaps. */
+    private var prefetchedStreams: Triple<Int, Int, List<StreamOption>>? = null
     private var upNextArming = false
     private var upNextCancelled = false
     private var upNextJob: Job? = null
@@ -744,7 +738,7 @@ class PlayerViewModel(
         }
         allResolvedStreams = streams
         _state.update { it.copy(checkingSources = true) }
-        val prepared = prepareStreams(streams, curSeason, curEpisode)
+        val prepared = prepareStreams(streams, curSeason, curEpisode, qualityFirst = true)
         if (identity != curSeason to curEpisode) return
         candidates = prepared.candidates.filter(::isSelectable)
         _state.update { it.copy(streams = prepared.all.filter(::isSelectable), episodeVerdicts = prepared.verdicts) }
@@ -762,11 +756,10 @@ class PlayerViewModel(
         season: Int?,
         episode: Int?,
         refreshReadiness: Boolean = false,
+        qualityFirst: Boolean = false,
     ): PreparedStreams {
-        // Episode-title cross-check (EpisodeMatch.kt): demote releases whose filename
-        // carries a DIFFERENT episode's title (off-by-one numbering), boost ones carrying
-        // the requested title. Movies / missing episode data => empty map => every rank is
-        // UNKNOWN (1) and the re-rank below is a no-op, so behavior is unchanged.
+        // A positively mismatched episode stays out of the quality wait. Unknown
+        // titles and confirmed matches share the same quality order.
         val verdicts: Map<String, EpisodeTitleVerdict> =
             if (target.type == MediaType.SHOW && season != null && episode != null) {
                 val eps = runCatching { episodesFor(season) }.getOrDefault(emptyList())
@@ -778,34 +771,28 @@ class PlayerViewModel(
             } else emptyMap()
         fun rankOf(s: StreamOption): Int = verdicts[s.url]?.sortRank ?: 1
 
-        // Quality sort first, then a STABLE verdict re-rank: CONFIRMED first, UNKNOWN keeps
-        // today's ordering, MISMATCH sinks last. sortedBy is stable.
         val group = if (season != null && episode != null) episodesCache[season]?.firstOrNull { it.number == episode } else null
         val complete = streams.filter { EpisodeMatch.coversGroup(it.title, group?.parts?.map { part -> part.name }.orEmpty()) }
-        val sorted: List<StreamOption> =
-            runCatching { streamRepo.sortStreams(complete.filter(::isSelectable), settings.preferredQuality) }
-                .getOrDefault(complete.filter(::isSelectable))
+        val sorted = streamRepo.sortStreams(complete.filter(::isSelectable), settings.preferredQuality)
+        fun playable(stream: StreamOption) = stream.url.isNotBlank() && stream.url !in blacklistedUrls
         val requestedAt = System.nanoTime() / 1_000_000
-        val readiness = container.streamRecoveryApi.startupReadiness(sorted, refreshReadiness, waitForReadyMs = 3_500)
+        val readiness = container.streamRecoveryApi.startupReadiness(
+            sorted.filter { playable(it) && rankOf(it) != 2 },
+            forceRefresh = refreshReadiness,
+            qualityFirst = qualityFirst,
+        )
         val observed = sorted.map { it.withObservedReadiness(readiness, requestedAt) }
-        val healthy = startupCandidates(observed, readiness, ::rankOf)
-        // Keep explicit group continuity without delaying first playback on probe batches.
+        val remaining = observed.filter(::playable)
+        val healthy = startupCandidates(remaining, readiness, ::rankOf)
         val hint = handoffLease?.handoff?.sourceHint?.takeIf { !handoffFinished }
         val promoted = hint?.let { source ->
             healthy.firstOrNull { it.title == source.title && it.sourceName == source.sourceName && rankOf(it) != 2 }
                 ?: source.bingeGroup?.let { group -> healthy.firstOrNull { it.bingeGroup == group && rankOf(it) != 2 } }
-        } ?: manualGroup?.let { group ->
-            healthy.firstOrNull { it.bingeGroup == group && rankOf(it) != 2 }
-        } ?: lastBingeGroup?.let { group ->
-            healthy.firstOrNull { it.bingeGroup == group && rankOf(it) != 2 }
-        }
-        val ordered = startupCandidates(observed, readiness, ::rankOf, promoted)
+        } ?: healthy.tiedGroup(manualGroup) ?: healthy.tiedGroup(lastBingeGroup)
+        val ordered = if (promoted == null) healthy else startupCandidates(remaining, readiness, ::rankOf, promoted)
         return PreparedStreams(
-            raw = streams,
             all = observed,
-            candidates = ordered
-                .distinctBy { it.url }
-                .filterNot { it.url in blacklistedUrls },
+            candidates = ordered.distinctBy { it.url },
             verdicts = verdicts,
         )
     }
@@ -1846,12 +1833,8 @@ class PlayerViewModel(
         runCatching {
             val streams = streamRepo.streamsFor(id, MediaType.SHOW, next.season, next.number)
             if (streams.isEmpty()) return
-            val sorted = streamRepo.sortStreams(streams.filter(::isSelectable), settings.preferredQuality)
-            // Mirror prepareStreams' group precedence (manual pick, then session binge)
-            // so the URL the worker fingerprints is the one that will actually play.
-            val pick = manualGroup?.let { g -> sorted.firstOrNull { it.bingeGroup == g } }
-                ?: lastBingeGroup?.let { g -> sorted.firstOrNull { it.bingeGroup == g } }
-                ?: sorted.firstOrNull() ?: return
+            val pick = streamRepo.autoPick(streams.filter(::isSelectable), settings.preferredQuality,
+                previousBingeGroup = lastBingeGroup, manualGroup = manualGroup) ?: return
             companion.reportPlay(id, next.season, next.number, pick.url)
         }
     }
@@ -2075,7 +2058,7 @@ class PlayerViewModel(
     }
 
     /**
-     * Resolve and rank the next episode ahead of the swap without blocking on byte probes.
+     * Resolve the next episode ahead of the swap without blocking on byte probes.
      */
     private suspend fun prefetchNextStreams(ep: Episode) {
         val id = imdbId ?: return
@@ -2083,7 +2066,7 @@ class PlayerViewModel(
         if (cached != null && cached.first == ep.season && cached.second == ep.number) return
         prefetchedStreams = runCatching {
             val streams = streamRepo.streamsFor(id, MediaType.SHOW, ep.season, ep.number)
-            Triple(ep.season, ep.number, prepareStreams(streams, ep.season, ep.number))
+            Triple(ep.season, ep.number, streams)
         }.getOrNull()
     }
 
@@ -2228,12 +2211,12 @@ class PlayerViewModel(
                 ?.takeIf { it.first == ep.season && it.second == ep.number }
                 ?.third
             prefetchedStreams = null
-            if (pre != null && pre.all.isNotEmpty()) {
-                allResolvedStreams = pre.raw
+            if (!pre.isNullOrEmpty()) {
+                allResolvedStreams = pre
                 _state.update { it.copy(checkingSources = true) }
                 // Prefetch may be an entire episode old. Read current cached
                 // health again; an evicted warm or cooled-down failure is stale.
-                val refreshed = prepareStreams(pre.raw, ep.season, ep.number, refreshReadiness = true)
+                val refreshed = prepareStreams(pre, ep.season, ep.number, refreshReadiness = true, qualityFirst = true)
                 candidates = refreshed.candidates.filter { it.url !in blacklistedUrls && isSelectable(it) }
                 _state.update { it.copy(streams = refreshed.all.filter(::isSelectable), episodeVerdicts = refreshed.verdicts) }
                 val pick = candidates.firstOrNull()

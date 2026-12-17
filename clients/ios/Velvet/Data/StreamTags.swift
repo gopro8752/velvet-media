@@ -65,7 +65,7 @@ enum StreamTags {
 
     // ---- HDR (one, best-first; SDR only as an explicit last resort) ----
     private static let hdr: [(String, NSRegularExpression)] = [
-        ("Dolby Vision", rx(#"(?<![a-z0-9])(?:dolby[\-. ]?vision|dovi|dvhe|dvh1|dv)(?![a-z0-9])"#)),
+        ("Dolby Vision", rx(#"(?<![a-z0-9])(?:dolby[\-. ]?vision|dovi|dvhe|dvh1|dvav|dva1|dav1|dv(?:p?(?:5|7|8|10|20))?)(?![a-z0-9])"#)),
         ("HDR10+", rx(#"(?<![a-z0-9])hdr10(?:\+|plus|p)(?![a-z0-9])"#)),
         ("HDR10", rx(#"(?<![a-z0-9])hdr10(?![a-z0-9])"#)),
         ("HDR", rx(#"(?<![a-z0-9])hdr(?![a-z0-9])"#)),

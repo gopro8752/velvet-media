@@ -104,18 +104,19 @@ class StreamRecoveryApi(client: OkHttpClient, private val settings: SettingsRepo
 
     /** Read cached startup state from our configured backend, never media bytes. */
     suspend fun startupReadiness(streams: List<StreamOption>, forceRefresh: Boolean = false,
-        waitForReadyMs: Long = 0): Map<String, SourceReadiness> {
+        waitForReadyMs: Long = 0, qualityFirst: Boolean = false): Map<String, SourceReadiness> {
         val sync = settings.settings.first().syncUrl.toHttpUrlOrNull() ?: return emptyMap()
         val local = streams.filter { stream ->
             endpoint(stream.url, "health")?.let { sameOrigin(sync, it) } == true
         }
-        return awaitStartupReadiness(local, forceRefresh, waitForReadyMs) { refresh ->
-            startupReadinessSnapshot(local, System.nanoTime() / 1_000_000, refresh,
+        suspend fun snapshot(candidates: List<StreamOption>, refresh: Boolean) =
+            startupReadinessSnapshot(candidates, System.nanoTime() / 1_000_000, refresh,
                 bulkQuery = ::bulkStartupReadiness) { stream ->
                 health(stream)?.let { state -> state.startup ?: SourceReadiness(
                     if (state.status in setOf("unsupported", "incomplete")) "unavailable" else "unverified") }
             }
-        }
+        if (qualityFirst) return awaitQualityReadiness(local, forceRefresh, snapshot = ::snapshot)
+        return awaitStartupReadiness(local, forceRefresh, waitForReadyMs) { refresh -> snapshot(local, refresh) }
     }
 
     /** One authenticated, cache-only request covers the ordinary complete candidate list. */

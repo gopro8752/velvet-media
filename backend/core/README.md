@@ -12,6 +12,12 @@ This workspace contains deterministic policy shared by the Rust server, Android 
 
 Players own their callbacks, actual codecs and display inspection. They also keep platform-specific media selection, session and queue state, network transports, storage, and some title-matching and presentation logic. The core supplies decisions to those systems. The server owns session and source history.
 
+## Startup selection
+
+The resolver checks sources concurrently. The clients sort eligible releases by quality before comparing cached readiness. A ready source starts immediately if no strictly better eligible candidate is unresolved. Otherwise the client holds that source as a fallback and polls only the higher-ranked contenders. The shared timing policy allows up to two seconds after the first usable result and 3.5 seconds overall for readiness, whichever expires first. These limits exclude search, network delivery and decoder startup.
+
+The automatic choice is the highest-ranked verified option at the cutoff. Without one, the player can try an unverified entry directly. A previous release group only breaks a true quality tie. Manual selections, exact handoffs and the shorter mid-play recovery path remain separate. An opening that passes a check can still have missing data later.
+
 ## Build requirements
 
 Use current stable Rust with rustup. Build client projects in their original folders so relative paths resolve. Generated libraries stay in build output.

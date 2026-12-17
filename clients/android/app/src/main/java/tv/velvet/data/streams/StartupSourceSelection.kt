@@ -8,8 +8,27 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
+import tv.velvet.core.VelvetCore
 import tv.velvet.data.model.SourceReadiness
 import tv.velvet.data.model.StreamOption
+
+/** Readiness is mutable. Build the immutable part of the key exactly once per sort. */
+internal fun StreamOption.qualityKey(preferred: ByteArray) =
+    VelvetCore.rank(title.encodeToByteArray(), quality.orEmpty().encodeToByteArray(), preferred, 1)
+
+private val noPreference = byteArrayOf()
+
+private fun StreamOption.sameQuality(other: StreamOption): Boolean =
+    (sizeBytes ?: -1L) == (other.sizeBytes ?: -1L) && qualityKey(noPreference) == other.qualityKey(noPreference)
+
+internal fun List<StreamOption>.tiedGroup(group: String?): StreamOption? {
+    if (group.isNullOrBlank()) return null
+    val best = firstOrNull() ?: return null
+    val match = firstOrNull { it.bingeGroup == group } ?: return null
+    return match.takeIf {
+        (it.sourceReadiness?.status == "ready") == (best.sourceReadiness?.status == "ready") && it.sameQuality(best)
+    }
+}
 
 private const val READINESS_LIFETIME_MS = 5_000L
 internal const val FAST_FALLBACK_WAIT_MS = 450L
@@ -108,7 +127,65 @@ internal suspend fun startupReadinessSnapshot(
     return results.toMap()
 }
 
-/** Give the server's parallel preparation a brief head start, without opening media. */
+/**
+ * Initial play and episode swaps only. Resolve cached status once, then ask
+ * exclusively about better pending candidates. Preserve the verified fallback
+ * across partial replies and charge HTTP time against both deadlines.
+ */
+internal suspend fun awaitQualityReadiness(
+    ordered: List<StreamOption>,
+    forceRefresh: Boolean,
+    now: () -> Long = { System.nanoTime() / 1_000_000 },
+    pause: suspend (Long) -> Unit = { delay(it) },
+    snapshot: suspend (List<StreamOption>, Boolean) -> Map<String, SourceReadiness>,
+): Map<String, SourceReadiness> {
+    val start = now()
+    val eligible = ordered.distinctBy { it.url }
+    val latest = mutableMapOf<String, SourceReadiness>()
+    if (!forceRefresh) eligible.forEach { stream ->
+        stream.freshReadiness(start)?.let { latest[stream.url] = it }
+    }
+    val cachedBest = eligible.firstOrNull { latest[it.url]?.status == "ready" }
+    var firstReady = cachedBest?.let { start }
+    var deadline = start + if (cachedBest == null) 3_500L else 2_000L
+    var requested = if (cachedBest == null) eligible else
+        eligible.takeWhile { it.url != cachedBest.url }.dropLastWhile { it.sameQuality(cachedBest) }
+    var refresh = forceRefresh
+    var finalPoll = false
+    while (requested.isNotEmpty()) {
+        val updates = withTimeoutOrNull(deadline - now()) { snapshot(requested, refresh) } ?: break
+        if (updates.isEmpty()) break
+        latest.putAll(updates)
+        if (finalPoll) break
+        val pending = mutableListOf<StreamOption>()
+        var best: StreamOption? = null
+        for (stream in eligible) {
+            when (latest[stream.url]?.status) {
+                "ready" -> { best = stream; break }
+                "unavailable" -> continue
+                null -> if (stream.sourceReadiness?.status != "unavailable") pending += stream
+                else -> pending += stream
+            }
+        }
+        val at = now()
+        if (best != null && firstReady == null) {
+            firstReady = at
+            deadline = minOf(deadline, at + 2_000L)
+        }
+        // Ties are adjacent in an intrinsic quality ordering.
+        requested = if (best == null) pending else pending.dropLastWhile { it.sameQuality(best) }
+        val wait = VelvetCore.startupWaitMs(at - start, at - (firstReady ?: at), requested.size, best != null)
+        if (wait <= 0 || at >= deadline) break
+        // Leave room for the final cached-status reply before the cut-off.
+        val room = (deadline - at - 50L).coerceAtLeast(0)
+        finalPoll = wait >= room
+        pause(minOf(wait, room))
+        refresh = true
+    }
+    return latest
+}
+
+/** Fast fallback keeps its existing first-ready budget. */
 internal suspend fun awaitStartupReadiness(
     streams: List<StreamOption>,
     forceRefresh: Boolean,
@@ -137,9 +214,10 @@ internal fun startupCandidates(
     preferred: StreamOption? = null,
     preferPreparedPosition: Boolean = false,
 ): List<StreamOption> {
-    fun readyRank(stream: StreamOption) = if (readiness[stream.url]?.status == "ready") 0 else 1
+    fun status(stream: StreamOption) = (readiness[stream.url] ?: stream.sourceReadiness)?.status
+    fun readyRank(stream: StreamOption) = if (status(stream) == "ready") 0 else 1
     fun mismatchRank(stream: StreamOption) = if (verdictRank(stream) == 2) 1 else 0
-    val eligible = ordered.filterNot { readiness[it.url]?.status == "unavailable" }
+    val eligible = ordered.filterNot { status(it) == "unavailable" }
         .sortedWith(compareBy<StreamOption> { mismatchRank(it) }.thenBy { readyRank(it) })
     // A mid-play alternate verified at the current position is more useful than
     // a higher-quality source with only its opening warmed. Initial sticky group
@@ -148,6 +226,6 @@ internal fun startupCandidates(
     val first = eligible.firstOrNull() ?: return emptyList()
     val promoted = preferred?.takeIf { wanted -> eligible.any { it.url == wanted.url } &&
         mismatchRank(wanted) == mismatchRank(first) &&
-        (preferPreparedPosition || (readyRank(wanted) == readyRank(first) && wanted.quality == first.quality)) }
+        (preferPreparedPosition || (readyRank(wanted) == readyRank(first) && wanted.sameQuality(first))) }
     return if (promoted == null) eligible else listOf(promoted) + eligible.filterNot { it.url == promoted.url }
 }

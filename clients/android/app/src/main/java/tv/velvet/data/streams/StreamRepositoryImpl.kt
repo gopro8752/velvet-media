@@ -1,6 +1,5 @@
 package tv.velvet.data.streams
 
-import tv.velvet.core.VelvetCore
 import java.util.Locale
 
 import kotlinx.coroutines.CancellationException
@@ -78,14 +77,9 @@ class StreamRepositoryImpl(
         /** Parse each release once, with the same Rust key as the warm engine. */
         fun ranked(streams: List<StreamOption>, preferredQuality: String): List<StreamOption> {
             val pref = preferredQuality.encodeToByteArray()
-            val keys = streams.map { stream ->
-                val readiness = when (stream.sourceReadiness?.status) {
-                    "ready" -> 0
-                    "unavailable" -> 2
-                    else -> 1
-                }
-                VelvetCore.rank(stream.title.encodeToByteArray(), stream.quality.orEmpty().encodeToByteArray(), pref, readiness)
-            }
+            // A readiness snapshot may belong to an earlier prefetch. Keep the
+            // quality order independent, then apply the latest readiness once.
+            val keys = streams.map { it.qualityKey(pref) }
             return streams.indices.sortedWith(compareBy<Int> { keys[it] }
                 .thenByDescending { streams[it].sizeBytes ?: -1L }).map(streams::get)
         }
@@ -152,18 +146,9 @@ class StreamRepositoryImpl(
         previousBingeGroup: String?,
         manualGroup: String?,
     ): StreamOption? {
-        if (streams.isEmpty()) return null
         val sorted = sortStreams(streams, preferredQuality)
-        // A hand-picked release group (the user overrode an autopick that had issues)
-        // outranks session binge continuity. No match for this episode? Fall through
-        // silently — best quality just plays, per the owner's spec.
-        if (!manualGroup.isNullOrBlank()) {
-            sorted.firstOrNull { it.bingeGroup == manualGroup }?.let { return it }
-        }
-        if (!previousBingeGroup.isNullOrBlank()) {
-            sorted.firstOrNull { it.bingeGroup == previousBingeGroup }?.let { return it }
-        }
-        return sorted.first()
+        val eligible = startupCandidates(sorted, emptyMap())
+        return eligible.tiedGroup(manualGroup) ?: eligible.tiedGroup(previousBingeGroup) ?: eligible.firstOrNull()
     }
 
     // ── health probing ───────────────────────────────────────────────────────

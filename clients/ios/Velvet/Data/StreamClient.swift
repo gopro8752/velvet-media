@@ -7,6 +7,15 @@ enum StreamStartupSelection {
     }
 }
 
+extension StreamOption {
+    /// Keep the media score independent of the backend's changing readiness.
+    func qualityRank(_ preferred: String = "") -> UInt32 {
+        let label = quality ?? ""
+        return velvet_rank(title, title.utf8.count, label, label.utf8.count,
+                           preferred, preferred.utf8.count, 1)
+    }
+}
+
 /// Stremio-protocol-compatible stream resolution — 1:1 port of the Android
 /// StreamRepositoryImpl.kt (+ StremioDtos.kt, inlined below).
 ///
@@ -87,14 +96,10 @@ final class StreamClient: StreamRepository {
     /// quality: a 90 GB WEB-DL re-encode must never outrank a 60 GB UHD remux
     /// with DV and lossless audio, which is exactly what sorting size-first did.
     func sortStreams(_ streams: [StreamOption], preferredQuality: String) -> [StreamOption] {
-        // Core returns an ascending quality key. Keep sizes at full precision.
-        let keys = streams.map { stream in
-            let quality = stream.quality ?? ""
-            return velvet_rank(stream.title, stream.title.utf8.count,
-                               quality, quality.utf8.count, preferredQuality, preferredQuality.utf8.count,
-                               UInt8(clamping: stream.startupReadiness?.rank ?? 1))
-        }
+        let keys = streams.map { $0.qualityRank(preferredQuality) }
         return streams.indices.sorted { l, r in
+            let left = streams[l].startupReadiness?.rank ?? 1, right = streams[r].startupReadiness?.rank ?? 1
+            if left != right { return left < right }
             if keys[l] != keys[r] { return keys[l] < keys[r] }
             let a = streams[l].sizeBytes ?? -1, b = streams[r].sizeBytes ?? -1
             return a == b ? l < r : a > b
@@ -108,16 +113,17 @@ final class StreamClient: StreamRepository {
     /// Read one cached snapshot for the whole list; the backend discovers media
     /// concurrently without tying up the client or its playback connections.
     func refreshStartupReadiness(_ streams: [StreamOption], waitForReady: Bool) async -> [StreamOption] {
-        await readiness(streams, budget: waitForReady ? 3.5 : 2, singlePass: false)
+        await readiness(streams, budget: waitForReady ? 3.5 : 2, singlePass: false, preferBest: waitForReady)
     }
 
     func quickStartupReadiness(_ streams: [StreamOption]) async -> [StreamOption] {
         await readiness(streams, budget: 0.45, singlePass: true)
     }
 
-    private func readiness(_ streams: [StreamOption], budget: TimeInterval, singlePass: Bool) async -> [StreamOption] {
-        let (backend, token) = await MainActor.run { (settings.syncUrl, settings.syncToken) }
-        let indices = streams.indices.filter { StreamLookahead.belongsToBackend(streams[$0].url, base: backend) }
+    private func readiness(_ streams: [StreamOption], budget: TimeInterval, singlePass: Bool,
+                           preferBest: Bool = false) async -> [StreamOption] {
+        let (backend, token, preferred) = await MainActor.run { (settings.syncUrl, settings.syncToken, settings.preferredQuality) }
+        var indices = streams.indices.filter { StreamLookahead.belongsToBackend(streams[$0].url, base: backend) }
         guard !indices.isEmpty else { return streams }
         var updated = streams
         for index in indices {
@@ -126,10 +132,22 @@ final class StreamClient: StreamRepository {
                 updated[index].startupReadiness = nil
             }
         }
-        let deadline = Date().addingTimeInterval(budget)
+        // Poll the highest quality batch first, even if an add-on put it last.
+        // The input order is preserved for callers, including explicit picks.
+        let keys = preferBest ? updated.map { $0.qualityRank(preferred) } : []
+        func better(_ a: Int, _ b: Int) -> Bool {
+            if keys[a] != keys[b] { return keys[a] < keys[b] }
+            return (streams[a].sizeBytes ?? -1) > (streams[b].sizeBytes ?? -1)
+        }
+        if preferBest { indices.sort(by: better) }
+        let clock = ProcessInfo.processInfo
+        let start = clock.systemUptime
+        var deadline = start + budget
+        var firstReady: TimeInterval?
+        var finalPoll = false
         repeat {
             for offset in stride(from: 0, to: indices.count, by: 256) {
-                let remaining = deadline.timeIntervalSinceNow
+                let remaining = deadline - clock.systemUptime
                 guard remaining > 0, !Task.isCancelled else { return updated }
                 let batch = Array(indices[offset..<min(offset + 256, indices.count)])
                 let snapshot = updated
@@ -145,7 +163,7 @@ final class StreamClient: StreamRepository {
                     // Older backends: small cached-health requests only, with
                     // the same overall deadline and four requests in flight.
                     for part in stride(from: 0, to: batch.count, by: 4) {
-                        let remaining = deadline.timeIntervalSinceNow
+                        let remaining = deadline - clock.systemUptime
                         guard remaining > 0, !Task.isCancelled else { return updated }
                         await withTaskGroup(of: (Int, SourceStartupReadiness?).self) { group in
                             for index in batch[part..<min(part + 4, batch.count)] {
@@ -160,10 +178,34 @@ final class StreamClient: StreamRepository {
                     }
                     return updated
                 } else { return updated }
+                if preferBest && batch.contains(where: { updated[$0].startupReadiness?.status == "ready" }) { break }
             }
-            if singlePass || updated.contains(where: { $0.startupReadiness?.status == "ready" }) { break }
-            try? await Task.sleep(nanoseconds: 200_000_000)
-        } while !Task.isCancelled && deadline.timeIntervalSinceNow > 0
+            if singlePass || finalPoll { break }
+            let now = clock.systemUptime
+            var delay: Int64 = 200
+            if preferBest {
+                // A fresh winner stays available even if a later snapshot times out.
+                // Only unresolved releases that can strictly improve it remain.
+                let winner = indices.first { updated[$0].startupReadiness?.status == "ready" }
+                if winner != nil && firstReady == nil {
+                    firstReady = now
+                    deadline = min(deadline, now + 2)
+                }
+                indices = indices.filter { i in
+                    (updated[i].startupReadiness?.rank ?? 1) == 1 && (winner.map { better(i, $0) } ?? true)
+                }
+                delay = velvet_startup_wait_ms(Int64((now - start) * 1000), Int64((now - (firstReady ?? now)) * 1000),
+                                               Int32(clamping: indices.count), firstReady != nil)
+            } else if updated.contains(where: { $0.startupReadiness?.status == "ready" }) { break }
+            guard delay > 0, now < deadline else { break }
+            if preferBest {
+                // Save the last 50 ms for a final status reply near the cutoff.
+                let room = max(0, Int64((deadline - now) * 1000) - 50)
+                finalPoll = delay >= room
+                delay = min(delay, room)
+            }
+            try? await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000)
+        } while !Task.isCancelled && clock.systemUptime < deadline
         return updated
     }
 

@@ -59,7 +59,7 @@ object StreamTags {
 
     // ---- HDR (one, best-first; SDR only as an explicit last resort) ----
     private val HDR: List<Pair<String, Regex>> = listOf(
-        "Dolby Vision" to Regex("""(?<![a-z0-9])(?:dolby[\-. ]?vision|dovi|dvhe|dvh1|dv)(?![a-z0-9])"""),
+        "Dolby Vision" to Regex("""(?<![a-z0-9])(?:dolby[\-. ]?vision|dovi|dvhe|dvh1|dvav|dva1|dav1|dv(?:p?(?:5|7|8|10))?)(?![a-z0-9])"""),
         "HDR10+" to Regex("""(?<![a-z0-9])hdr10(?:\+|plus|p)(?![a-z0-9])"""),
         "HDR10" to Regex("""(?<![a-z0-9])hdr10(?![a-z0-9])"""),
         "HDR" to Regex("""(?<![a-z0-9])hdr(?![a-z0-9])"""),

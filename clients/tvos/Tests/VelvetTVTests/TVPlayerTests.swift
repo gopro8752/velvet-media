@@ -57,6 +57,11 @@ final class TVPlayerTests: XCTestCase {
         XCTAssertFalse(sdr.supports(title: "Movie.2160p.HDR.HEVC"))
         XCTAssertTrue(sdr.supports(title: "Movie.1080p.SDR.H264"))
         XCTAssertTrue(sdr.supports(title: "Movie.1080p.H264"))
+        for label in ["DV7", "DVP8", "DV10", "DVP20", "dav1.10", "dva1", "dvav"] {
+            XCTAssertTrue(dv.supports(title: "Film." + label))
+            XCTAssertFalse(hdr.supports(title: "Film." + label))
+        }
+        XCTAssertTrue(TVVideoCompatibility.isDolbyCodec("dav1"))
         XCTAssertTrue(TVVideoCompatibility.isDolbyCodec("dvh1"))
         XCTAssertFalse(TVVideoCompatibility.isDolbyCodec("hevc"))
     }

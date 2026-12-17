@@ -42,6 +42,16 @@ pub unsafe extern "C" fn velvet_handoff(path: *const c_char, len: usize) -> bool
 }
 
 #[no_mangle]
+pub extern "C" fn velvet_startup_wait_ms(
+    elapsed_ms: i64,
+    since_ready_ms: i64,
+    better_pending: i32,
+    ready: bool,
+) -> i64 {
+    playback::startup_wait_ms(elapsed_ms, since_ready_ms, better_pending, ready)
+}
+
+#[no_mangle]
 pub extern "C" fn velvet_failover(
     now: i64,
     start: i64,

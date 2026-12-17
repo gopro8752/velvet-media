@@ -28,7 +28,7 @@ data class DisplayHdrPolicy(
             pq, hybridLogGamma, dolbyVision, hdr10 || hdr10Plus, hlg)
 
     companion object {
-        private val DOLBY_CODEC = Regex("^(?:dvhe|dvh1|dvav|dva1)(?:\\.|$)", RegexOption.IGNORE_CASE)
+        private val DOLBY_CODEC = Regex("^(?:dvhe|dvh1|dvav|dva1|dav1)(?:\\.|$)", RegexOption.IGNORE_CASE)
         private val HLG = Regex("(?<![a-z0-9])hlg(?![a-z0-9])", RegexOption.IGNORE_CASE)
 
         fun releaseRange(title: String): DynamicRange {

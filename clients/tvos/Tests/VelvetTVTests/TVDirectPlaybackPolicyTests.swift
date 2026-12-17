@@ -15,6 +15,9 @@ final class TVDirectPlaybackPolicyTests: XCTestCase {
         XCTAssertTrue(options.panelPresentsDolbyVision)
         XCTAssertFalse(options.forceDolbyVisionOnNonDVDisplay)
         XCTAssertEqual(options.dolbyVisionHandling, .automatic)
+        // Also catches an Xcode project that silently dropped the package trait.
+        XCTAssertTrue(options.preferDualLayerDolbyVision)
+        XCTAssertEqual(options.dualLayerRoute, .avPlayerOutput)
         XCTAssertFalse(options.autoplay)
         XCTAssertEqual(options.httpHeaders["User-Agent"], "Velvet fixture")
         for channels in [0, 2] {
@@ -22,6 +25,7 @@ final class TVDirectPlaybackPolicyTests: XCTestCase {
                 headers: [:], display: hdr, maximumOutputChannels: channels)
             XCTAssertEqual(options.audioBridgeMode, .surroundCompat)
             XCTAssertEqual(options.dolbyVisionHandling, .baseLayerOnly)
+            XCTAssertFalse(options.preferDualLayerDolbyVision)
             XCTAssertFalse(options.panelPresentsDolbyVision)
             XCTAssertFalse(options.forceDolbyVisionOnNonDVDisplay)
         }
@@ -32,6 +36,35 @@ final class TVDirectPlaybackPolicyTests: XCTestCase {
         XCTAssertFalse(TVDirectPlaybackPolicy.acceptsDolbyVideo(profile: 5, baseLayer: 0, native: false, display: dv))
         XCTAssertFalse(TVDirectPlaybackPolicy.acceptsDolbyVideo(profile: 5, baseLayer: 0, native: true, display: hdr))
         XCTAssertFalse(TVDirectPlaybackPolicy.acceptsDolbyVideo(profile: nil, baseLayer: nil, native: true, display: dv))
+    }
+
+    func testAdvancedProfilesRequireAnAppropriateRoute() {
+        for profile in [10, 20] {
+            XCTAssertTrue(TVDirectPlaybackPolicy.acceptsDolbyVideo(
+                profile: profile, baseLayer: 0, native: true, display: dv))
+            XCTAssertFalse(TVDirectPlaybackPolicy.acceptsDolbyVideo(
+                profile: profile, baseLayer: 0, native: false, display: dv))
+            XCTAssertFalse(TVDirectPlaybackPolicy.acceptsDolbyVideo(
+                profile: profile, baseLayer: 0, native: true, display: hdr))
+        }
+        XCTAssertTrue(TVDirectPlaybackPolicy.acceptsDolbyVideo(profile: 10, baseLayer: 1, native: false, display: hdr))
+        XCTAssertTrue(TVDirectPlaybackPolicy.acceptsDolbyVideo(profile: 10, baseLayer: 2, native: false, display: sdr))
+        XCTAssertFalse(TVDirectPlaybackPolicy.acceptsDolbyVideo(profile: 10, baseLayer: 4, native: false, display: hdr))
+        XCTAssertTrue(TVDirectPlaybackPolicy.acceptsDolbyVideo(profile: 10, baseLayer: 4, native: false, display: dv))
+        XCTAssertFalse(TVDirectPlaybackPolicy.acceptsDolbyVideo(profile: 9, baseLayer: 1, native: true, display: dv))
+        XCTAssertTrue(TVDirectPlaybackPolicy.acceptsDolbyVideo(profile: 7, baseLayer: 6, native: false, display: dv))
+        XCTAssertFalse(TVDirectPlaybackPolicy.acceptsDolbyVideo(profile: 7, baseLayer: 6, native: false, display: sdr))
+    }
+
+    func testAdvancedDolbySourcesBypassProgressiveMP4FastPath() {
+        for title in ["Movie.DV.P7.FEL.mp4", "Movie.DVHE.07.06.mov", "Movie.DoVi.Profile.7.mp4",
+                      "Movie.DV.MEL.mp4", "Movie.DV10.AV1.mp4", "Movie.dav1.mp4", "Movie.DV.P20.mov"] {
+            XCTAssertEqual(TVPlaybackRoute.select(title), .direct, title)
+        }
+        XCTAssertEqual(TVPlaybackRoute.select("Movie.DV.P5.mp4"), .native)
+        XCTAssertEqual(TVPlaybackRoute.select("Movie.DV.7.1.mp4"), .native)
+        XCTAssertEqual(TVPlaybackRoute.select("Mel.1080p.mp4"), .vlc)
+        XCTAssertEqual(TVPlaybackRoute.select("Movie.DV.P8.1.mov"), .native)
     }
 
     func testBaseLayerIsCheckedAgainstDisplay() {

@@ -14,8 +14,13 @@ enum TVPlaybackRoute: Equatable {
         guard tags.contains(where: { $0.kind == .hdr && $0.label == "Dolby Vision" }) else {
             return .vlc
         }
-        let progressive = title.range(of: #"(?i)\.(mp4|mov)(?:$|\s)"#, options: .regularExpression) != nil
-        return progressive ? .native : .direct
+        guard title.range(of: #"(?i)\.(mp4|mov)(?:$|\s)"#, options: .regularExpression) != nil else {
+            return .direct
+        }
+        // These streams need Aether's probe and conversion even in MP4.
+        // Restrict profile hints to DV titles to avoid matching names like Mel.
+        let advanced = #"(?i)(?<![a-z0-9])(?:[fm]el|dav1|av1|mv[. -]?hevc|(?:dvhe|dvh1)[.-]0?7|(?:dv)?p(?:rofile)?[. -]?(?:0?7|10|20)|dv(?:0?7|10|20))(?![a-z0-9])"#
+        return title.range(of: advanced, options: .regularExpression) == nil ? .native : .direct
     }
 }
 

@@ -40,6 +40,11 @@ To use [Velour](../../launcher/README.md), sign **both applications with the sam
 
 ## Stream recovery
 
+On Play and autoplay, Velvet keeps the best verified compatible release while
+the server checks higher-ranked candidates. If the top choice is ready, it
+can start immediately. A slower upgrade gets [up to two additional seconds](../../backend/core/README.md#startup-selection).
+A previously selected release group only breaks ties in quality.
+
 Source selection checks the connected display's HDR capabilities, including when
 choosing automatic fallbacks, picking a source manually, or accepting Send to TV.
 Dolby Vision releases are skipped on displays that do not report Dolby Vision;
@@ -47,6 +52,12 @@ an HDR label alongside DV is not proof of a compatible base layer. HDR10+ releas
 can use their HDR10 base on an HDR10 display. The player also checks the actual
 video format after loading, to catch missing release tags. This selects a compatible
 source without video transcoding or tone mapping.
+
+On compatible 2019 Shield setups, single-track Dolby Vision Profile 7 remuxes
+can play using the base picture and Dolby Vision metadata. The Android player
+relies on the device decoder. It does not reconstruct the full enhancement
+layer or combine independent video tracks. A Dolby Vision indicator alone
+cannot distinguish these cases.
 
 **Playback options → Block this release** skips the current movie release and moves
 to another available source, preserving playback position. Movie blocks are exact

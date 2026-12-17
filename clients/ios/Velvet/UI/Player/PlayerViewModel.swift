@@ -550,12 +550,8 @@ final class PlayerViewModel: ObservableObject {
         return PendingSeek(positionMs: row.positionMs, guardNearEnd: true)
     }
 
-    /// Episode-title cross-check (EpisodeMatch.swift): classify every stream and
-    /// stable-reorder — CONFIRMED first, UNKNOWN middle (incoming order
-    /// preserved), MISMATCH last. Movies / missing episode data => input
-    /// unchanged, empty map. Feed it the QUALITY-SORTED list so the verdict
-    /// re-rank is applied on top of the quality order (quality sort first,
-    /// verdict re-rank second — same contract as Android).
+    /// Check episode identity before waiting for higher-quality candidates.
+    /// Preserve order within both partitions for prefetch and handoff callers.
     private func applyEpisodeVerdicts(
         _ streams: [StreamOption], season: Int?, episode: Int?
     ) async -> ([StreamOption], [URL: EpisodeTitleVerdict]) {
@@ -608,15 +604,35 @@ final class PlayerViewModel: ObservableObject {
                       canChoose: false)
             return
         }
-        let prepared = await streamRepo.refreshStartupReadiness(found, waitForReady: true)
+        let (complete, verdicts) = await applyEpisodeVerdicts(found, season: season, episode: episode)
+        await startRanked(complete, verdicts: verdicts, season: season, episode: episode)
+    }
+
+    /// Cold starts and prefetched episodes use the same eligibility and timing.
+    /// Keep the full list for manual selection and later changes to blocks.
+    private func startRanked(_ options: [StreamOption], verdicts: [URL: EpisodeTitleVerdict],
+                             season: Int?, episode: Int?) async {
+        guard !tornDown, !Task.isCancelled, curSeason == season, curEpisode == episode else { return }
+        func mismatch(_ stream: StreamOption) -> Bool {
+            if case .mismatch = verdicts[stream.url] { return true }
+            return false
+        }
+        let eligible = options.filter { !isBlocked($0) && !failedStreamUrls.contains($0.url) }
+        let safe = eligible.filter { !mismatch($0) }
+        let refreshed = await streamRepo.refreshStartupReadiness(safe.isEmpty ? eligible : safe, waitForReady: true)
         guard !tornDown, !Task.isCancelled, curSeason == season, curEpisode == episode else { return }
         startupSnapshotAt = monotonicMs
-        let sorted = streamRepo.sortStreams(prepared, preferredQuality: settings.preferredQuality)
-        let (ranked, verdicts) = await applyEpisodeVerdicts(sorted, season: season, episode: episode)
-        guard !tornDown, !Task.isCancelled, curSeason == season, curEpisode == episode else { return }
+        let snapshot = Dictionary(refreshed.map { ($0.url, $0) }, uniquingKeysWith: { a, _ in a })
+        let updated = options.map { option in
+            var copy = option
+            if let fresh = snapshot[option.url] { copy.startupReadiness = fresh.startupReadiness }
+            else if copy.startupReadiness?.status == "ready" { copy.startupReadiness = nil }
+            return copy
+        }
+        let sorted = streamRepo.sortStreams(updated, preferredQuality: settings.preferredQuality)
         episodeVerdicts = verdicts
-        allResolvedStreams = ranked
-        streams = ranked.filter { !isBlocked($0) }
+        allResolvedStreams = sorted.filter { !mismatch($0) } + sorted.filter(mismatch)
+        streams = allResolvedStreams.filter { !isBlocked($0) }
         playBest(from: streams)
     }
 
@@ -2283,15 +2299,8 @@ final class PlayerViewModel: ObservableObject {
         }
         prefetchedStreams = nil
         if let pre, !pre.all.isEmpty {
-            // Adopt the prefetch's episode-title verdicts alongside its streams so
-            // isMismatch keeps demoting off-by-one releases for the new episode.
-            episodeVerdicts = pre.verdicts
-            let refreshed = await streamRepo.refreshStartupReadiness(pre.all, waitForReady: true)
+            await startRanked(pre.all, verdicts: pre.verdicts, season: ep.season, episode: ep.number)
             guard !tornDown, !Task.isCancelled, curSeason == ep.season, curEpisode == ep.number else { return }
-            startupSnapshotAt = monotonicMs
-            allResolvedStreams = streamRepo.sortStreams(refreshed, preferredQuality: settings.preferredQuality)
-            streams = allResolvedStreams.filter { !isBlocked($0) }
-            playBest(from: streams)
         } else {
             // Resolve/rank the new episode using cached backend startup checks.
             phase = .loading

@@ -15,7 +15,7 @@ import Foundation
 ///    preferred-quality match, resolution rank, REMUX, HDR rank (DoVi > HDR10+ >
 ///    HDR10/HDR), audio rank (TrueHD Atmos > DTS-X > TrueHD > DTS-HD MA > …),
 ///    then size desc as the final tiebreaker
-///  - autoPick: preserve bingeGroup within the best readiness/resolution tier
+///  - autoPick: preserve bingeGroup within the best readiness/quality tier
 ///  - probeStreams (v1.2.0, spec §3a): parallel 128 KB Range probes, healthy ones
 ///    only, in the input's order; never throws; all-fail returns the input unchanged
 protocol StreamRepository: Sendable {
@@ -44,14 +44,16 @@ protocol StreamRepository: Sendable {
 
 extension StreamRepository {
     /// Preserve the ranking and episode checks already applied by the player.
-    /// Continuity may only break a tie within the best ready resolution.
+    /// Continuity may only break a tie within a true quality tie.
     func pickRanked(_ ranked: [StreamOption], previousBingeGroup: String?) -> StreamOption? {
         let usable = ranked.lazy.filter { $0.startupReadiness?.status != "unavailable" }
         guard let best = usable.first else { return nil }
         guard let group = previousBingeGroup,
               !group.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return best }
-        return usable.first { $0.bingeGroup == group && $0.quality == best.quality
-            && ($0.startupReadiness?.rank ?? 1) == (best.startupReadiness?.rank ?? 1) } ?? best
+        let rank = best.qualityRank()
+        return usable.first { $0.bingeGroup == group && $0.sizeBytes == best.sizeBytes
+            && ($0.startupReadiness?.rank ?? 1) == (best.startupReadiness?.rank ?? 1)
+            && $0.qualityRank() == rank } ?? best
     }
 
 

@@ -20,7 +20,7 @@ struct TVVideoCompatibility: Equatable {
     }
 
     static func isDolbyCodec(_ code: String) -> Bool {
-        ["dvhe", "dvh1", "dvav", "dva1"].contains(code.lowercased())
+        ["dvhe", "dvh1", "dvav", "dva1", "dav1"].contains(code.lowercased())
     }
 
     #if os(tvOS)

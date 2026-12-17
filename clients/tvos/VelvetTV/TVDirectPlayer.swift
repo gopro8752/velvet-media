@@ -1,7 +1,7 @@
-import AetherEngine
 import AVFoundation
 import Combine
 import UIKit
+import VelvetPlayback
 @preconcurrency import VLCKitSPM
 
 /// The route depends on the TV and receiver. Choose it before preparing the
@@ -14,6 +14,12 @@ enum TVDirectPlaybackPolicy {
             httpHeaders: headers,
             forceDolbyVisionOnNonDVDisplay: false,
             dolbyVisionHandling: display.dolbyVision ? .automatic : .baseLayerOnly,
+            // Aether checks seekability, HEVC hardware, FEL vs MEL and decode
+            // budget. AVPlayer owns audio and timing while Metal composites
+            // the enhancement layer. Late frames use the 8.1 picture.
+            preferDualLayerDolbyVision: display.dolbyVision &&
+                AetherEngine.OptionalComponent.dualLayerDolbyVision.isBuiltIn,
+            dualLayerRoute: .avPlayerOutput,
             matchContentEnabled: true,
             panelPresentsDolbyVision: display.dolbyVision,
             audioBridgeMode: maximumOutputChannels > 2 ? .lossless : .surroundCompat,
@@ -23,14 +29,20 @@ enum TVDirectPlaybackPolicy {
         )
     }
 
-    /// SourceProbe comes from the actual elementary stream. Profile 5 has
-    /// no ordinary HEVC picture. Only allow native DV playback in that case.
+    /// Profiles 5, 20 (2D base view as 5) and AV1 10.0 have no ordinary
+    /// base picture. Aether needs a native DV route for these, including
+    /// hardware AV1 decoding for 10.0. Never show their raw software output.
     static func acceptsDolbyVideo(profile: Int?, baseLayer: Int?, native: Bool,
                                   display: TVVideoCompatibility) -> Bool {
-        if display.dolbyVision && native && [5, 7, 8].contains(profile ?? 0) { return true }
+        let nativeDV = display.dolbyVision && native
         switch profile {
-        case 7: return display.hdr10
-        case 8:
+        case 5, 20: return nativeDV
+        case 7:
+            // Aether can also compose FEL on its software host, using
+            // hardware HEVC decoding. Every Profile 7 has an HDR10 base.
+            return display.dolbyVision || display.hdr10
+        case 8, 10:
+            if nativeDV { return true }
             switch baseLayer {
             case 1: return display.hdr10
             case 2: return true
@@ -139,10 +151,10 @@ final class TVDirectPlayer: TVPlaybackBackend {
             guard probe.videoWidth > 0, probe.videoHeight > 0 else { return fail("noVideo") }
             captions.videoSize = CGSize(width: Int(probe.videoWidth), height: Int(probe.videoHeight))
             videoCodecs = [probe.videoCodecName].compactMap { $0 }
-            if probe.isDolbyVision || probe.dvProfile != nil {
-                dolbyProfile = probe.dvProfile ?? 0
-                baseLayer = probe.dvBLCompatID
-            }
+        }
+        if probe?.isDolbyVision == true || probe?.dvProfile != nil || engine.sourceDVProfile != nil {
+            dolbyProfile = engine.sourceDVProfile ?? probe?.dvProfile ?? 0
+            baseLayer = engine.sourceDVBLCompatID ?? probe?.dvBLCompatID
         }
         loaded = true
         guard compatible(engine) else { return }

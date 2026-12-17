@@ -204,8 +204,8 @@ class SettingsRepository(private val context: Context, private val json: Json) {
      * Sticky release group per show: imdbId -> bingeGroup, written ONLY when the user
      * hand-picks a stream from the picker (never by autopick or failover — a manual pick
      * after an autopick had issues is the owner saying "this group works, stay on it").
-     * The player reads it so every later episode of that show, this session and the
-     * next, prefers the same group when it exists. Kept out of [VelvetSettings]: only
+     * Later episodes prefer the same group when quality and readiness are tied.
+     * Kept out of [VelvetSettings] because only
      * the player reads it, and it grows per-show rather than being app-wide config.
      */
     val manualBingeGroups: Flow<Map<String, String>> =

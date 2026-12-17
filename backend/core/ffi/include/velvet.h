@@ -4,6 +4,7 @@
 #include <stdbool.h>
 // Strings are borrowed for this call only. Lengths are bytes, not characters.
 uint32_t velvet_rank(const char *title, size_t length, const char *quality, size_t qlength, const char *preferred, size_t plength, uint8_t readiness);
+int64_t velvet_startup_wait_ms(int64_t elapsed_ms, int64_t since_ready_ms, int32_t better_pending, bool ready);
 bool velvet_failover(int64_t now, int64_t start, int64_t progress, int64_t retry_until, bool established, bool fast_startup);
 bool velvet_completed(int64_t position, int64_t duration);
 bool velvet_rebuffer(bool buffering, bool eligible, bool played, bool seeking);

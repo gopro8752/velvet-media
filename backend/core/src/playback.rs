@@ -26,6 +26,28 @@ pub fn should_failover(
     }
 }
 
+/// Milliseconds until another cached readiness poll, or zero to commit.
+/// Clients supply candidates in intrinsic quality order, after display,
+/// episode and release filters. Only unknowns ahead of the best ready entry
+/// can improve the choice. A lone unverified option can open directly.
+pub fn startup_wait_ms(
+    elapsed_ms: i64,
+    since_ready_ms: i64,
+    better_pending: i32,
+    ready: bool,
+) -> i64 {
+    if better_pending <= 0 || (!ready && better_pending == 1) {
+        return 0;
+    }
+    let remaining = 3_500 - elapsed_ms.clamp(0, 3_500);
+    let budget = if ready {
+        remaining.min(2_000 - since_ready_ms.clamp(0, 2_000))
+    } else {
+        remaining
+    };
+    budget.min(if elapsed_ms < 600 { 100 } else { 160 })
+}
+
 /// Shared resume, watch completion and seek-guard threshold. Unknown duration
 /// is never completion. Widen before multiplying to handle bad metadata.
 pub fn completed(position: i64, duration: i64) -> bool {
@@ -72,6 +94,21 @@ pub fn display_supports(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn quality_wait_only_applies_while_a_better_choice_is_possible() {
+        assert_eq!(startup_wait_ms(0, 0, 0, true), 0);
+        assert_eq!(startup_wait_ms(0, 0, 0, false), 0);
+        assert_eq!(startup_wait_ms(0, 0, 1, false), 0);
+        assert_eq!(startup_wait_ms(0, 0, 2, false), 100);
+        assert_eq!(startup_wait_ms(200, 0, 1, true), 100);
+        assert_eq!(startup_wait_ms(800, 200, 4, true), 160);
+        assert_eq!(startup_wait_ms(2_400, 1_995, 3, true), 5);
+        assert_eq!(startup_wait_ms(2_500, 2_000, 1, true), 0);
+        assert_eq!(startup_wait_ms(3_499, 10, 2, true), 1);
+        assert_eq!(startup_wait_ms(3_500, 0, 2, false), 0);
+        assert_eq!(startup_wait_ms(i64::MAX, i64::MIN, 100, true), 0);
+    }
+
     #[test]
     fn only_silent_automatic_starts_with_a_backup_take_the_short_path() {
         assert!(!should_failover(2_999, 1_000, 1_000, 0, false, true));

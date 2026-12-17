@@ -37,6 +37,11 @@ JNIEXPORT jboolean JNICALL METHOD(completed)(RECEIVER, jlong position, jlong dur
     return velvet_completed(position, duration);
 }
 
+JNIEXPORT jlong JNICALL METHOD(startupWaitMs)(RECEIVER, jlong elapsed, jlong sinceReady,
+                                                jint pending, jboolean ready) {
+    return velvet_startup_wait_ms(elapsed, sinceReady, pending, ready);
+}
+
 JNIEXPORT jboolean JNICALL METHOD(failover)(RECEIVER, jlong now, jlong start, jlong progress,
                                             jlong retry, jboolean established, jboolean fast_startup) {
     return velvet_failover(now, start, progress, retry, established, fast_startup);
