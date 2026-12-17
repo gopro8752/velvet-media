@@ -133,6 +133,9 @@ final class FairPlayLiveEngine: ObservableObject {
         keyDelegate = delegate
         self.keySession.setDelegate(delegate, queue: delegate.queue)
         self.keySession.addContentKeyRecipient(asset)
+        #if os(tvOS)
+        TVSubtitleStyle.apply(to: item)
+        #endif
         player.replaceCurrentItem(with: item)
         observations = [
             item.observe(\.status, options: [.new]) { [weak self] _, _ in

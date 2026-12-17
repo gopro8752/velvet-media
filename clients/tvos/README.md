@@ -70,6 +70,8 @@ On Dolby Vision displays the engine can combine both layers of a seekable Profil
 
 Aether can present the 2D view of Profile 20 as Profile 5. AV1 Profile 10.0 needs hardware AV1 decoding and a native Dolby Vision route. For 10.1, 10.2 and 10.4 Velvet also accepts compatible HDR10, SDR and HLG base layers respectively. Playback moves on when a safe route is unavailable.
 
+**Subtitles.** Native and direct players start at 3% of the screen or video height. VLC uses a 50% text scale across source changes and autoplay. Oversized picture-based dialogue in the direct player shrinks to fit while authored signs retain their placement. Text burned into the video remains part of the picture.
+
 **Audio.** The Apple TV decodes TrueHD locally from the same source as the video. It requests a lossless multichannel bridge when the output advertises multichannel support, with a Dolby Digital Plus compatibility route for other equipment. The final speaker layout depends on tvOS and the HDMI connection. This preserves a surround mix on supported setups without TrueHD Atmos bitstream passthrough or its height objects. Compatible Dolby Digital Plus Atmos can play through the native path.
 
 For ordinary non-Dolby Vision playback, if the local decoder cannot open a release, the VLC fallback can use an alternate track in the same language, preferring surround. A server-provided stereo PCM soundtrack remains the last compatibility option. If the source fails, Velvet attempts another release during ordinary playback. A phone transfer requires the exact source and returns control to the sender on failure.

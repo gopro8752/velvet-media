@@ -138,7 +138,14 @@ enum MobileAudioSelection {
 @MainActor
 final class PlayerEngine: NSObject, ObservableObject {
 
+    #if os(tvOS)
+    // VLC reads the subtitle scale from its library before the video output
+    // starts. Share one configured instance across autoplay and source changes.
+    static let tvLibrary = VLCLibrary(options: ["--sub-text-scale=50"])
+    private(set) var player = VLCMediaPlayer(library: PlayerEngine.tvLibrary)
+    #else
     private(set) var player = VLCMediaPlayer()
+    #endif
     #if os(tvOS)
     private var appleVideo: (any TVPlaybackBackend)?
     var isUsingDirectPlayer: Bool { appleVideo is TVDirectPlayer }
@@ -244,7 +251,11 @@ final class PlayerEngine: NSObject, ObservableObject {
         let retired = player
         retired.delegate = nil
         retired.drawable = nil
+        #if os(tvOS)
+        player = VLCMediaPlayer(library: Self.tvLibrary)
+        #else
         player = VLCMediaPlayer()
+        #endif
         NativePlayerLifetime.protect(player)
         player.delegate = self
         player.drawable = videoView

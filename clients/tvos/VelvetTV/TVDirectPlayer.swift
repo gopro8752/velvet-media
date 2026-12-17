@@ -298,6 +298,11 @@ final class TVDirectPlayer: TVPlaybackBackend {
         guard !stopped, let engine else { return }
         let time = engine.sourceTime
         let active = engine.subtitleCues.filter { $0.startTime <= time && time < $0.endTime }
+        if !active.isEmpty {
+            let native = engine.nativePlayerLayer?.videoRect.size ?? .zero
+            let display = native.width > 0 && native.height > 0 ? native : engine.softwareDisplaySize ?? .zero
+            if captions.displaySize != display { captions.displaySize = display }
+        }
         captions.display(active)
     }
 
@@ -320,7 +325,8 @@ final class TVDirectPlayer: TVPlaybackBackend {
 /// Draw decoded subtitle cues over Velvet's own surface. Bitmap subtitle
 /// coordinates are normalized to the source canvas, including letterboxing.
 private final class TVDirectCaptions: UIView {
-    var videoSize = CGSize.zero
+    var videoSize = CGSize.zero { didSet { setNeedsLayout() } }
+    var displaySize = CGSize.zero { didSet { setNeedsLayout() } }
     private let label = UILabel()
     private var images: [(UIImageView, SubtitleImage)] = []
     private var current: [SubtitleCue] = []
@@ -340,7 +346,8 @@ private final class TVDirectCaptions: UIView {
             label.layer.shadowOffset = .zero
             addSubview(label)
         }
-        label.text = cues.compactMap(\.text).joined(separator: "\n")
+        var seen = Set<String>()
+        label.text = cues.compactMap(\.text).filter { seen.insert($0).inserted }.joined(separator: "\n")
         images.forEach { $0.0.removeFromSuperview() }
         images = cues.compactMap { cue in
             guard case let .image(bitmap) = cue.body else { return nil }
@@ -353,18 +360,27 @@ private final class TVDirectCaptions: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        let rect = videoSize.width > 0 ? AVMakeRect(aspectRatio: videoSize, insideRect: bounds) : bounds
-        label.font = .systemFont(ofSize: max(20, bounds.height * 0.042), weight: .semibold)
-        let width = bounds.width * 0.86
-        let size = label.sizeThatFits(CGSize(width: width, height: bounds.height))
-        label.frame = CGRect(x: bounds.midX - width / 2, y: bounds.height * 0.92 - size.height,
+        let aspect = displaySize.width > 0 && displaySize.height > 0 ? displaySize : videoSize
+        let rect = aspect.width > 0 && aspect.height > 0 ? AVMakeRect(aspectRatio: aspect, insideRect: bounds) : bounds
+        guard !bounds.isEmpty else { return }
+        let width = bounds.width * 0.82
+        let fontSize = TVSubtitleStyle.textSize(in: bounds)
+        let limit = CGSize(width: width, height: CGFloat.greatestFiniteMagnitude)
+        label.font = .systemFont(ofSize: fontSize, weight: .medium)
+        var size = label.sizeThatFits(limit)
+        // Fit long cues without dropping lines or truncating dialogue.
+        if size.height > bounds.height * 0.14 {
+            let ratio = max(0.75, bounds.height * 0.14 / size.height)
+            label.font = .systemFont(ofSize: fontSize * ratio, weight: .medium)
+            size = label.sizeThatFits(limit)
+        }
+        label.frame = CGRect(x: bounds.midX - width / 2, y: bounds.minY + bounds.height * 0.92 - size.height,
                              width: width, height: size.height)
         for (image, bitmap) in images {
-            let height = bitmap.canvasSize.width > 0
-                ? rect.width * bitmap.canvasSize.height / bitmap.canvasSize.width : rect.height
-            let p = bitmap.position
-            image.frame = CGRect(x: rect.minX + p.minX * rect.width, y: rect.midY + (p.minY - 0.5) * height,
-                                 width: p.width * rect.width, height: p.height * height)
+            let pixels = CGSize(width: bitmap.cgImage.width, height: bitmap.cgImage.height)
+            image.frame = TVSubtitleStyle.bitmapFrame(position: bitmap.position, canvas: bitmap.canvasSize,
+                                                       pixels: pixels, video: rect, bounds: bounds,
+                                                       forced: bitmap.isForced, coded: videoSize)
         }
     }
 }

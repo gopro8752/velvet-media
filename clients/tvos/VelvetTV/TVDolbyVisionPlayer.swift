@@ -165,6 +165,7 @@ final class TVDolbyVisionPlayer {
         subtitleGroup = subtitles
         videoCodecs = codecs
         let item = AVPlayerItem(asset: asset)
+        TVSubtitleStyle.apply(to: item)
         if let audio, let first = playableOptions(audio).first {
             let selected = item.currentMediaSelection.selectedMediaOption(in: audio)
             if !playableOptions(audio).contains(where: { $0 == selected }) { item.select(first, in: audio) }
